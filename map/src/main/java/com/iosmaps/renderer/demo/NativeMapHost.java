@@ -70,6 +70,9 @@ public final class NativeMapHost extends FrameLayout {
 
     private final NativeMapView map;
     private final NavMapOverlay overlay;
+    private final IosNavView navView;
+    private int modeBeforeNav = -1;
+    private NavigationEndListener navigationEndListener;
     private final NativeMarkerLayer markers;
     private NativeMarkerLayer.MarkerClickListener markerClickListener;
     private NativeMarkerLayer.PolylineClickListener polylineClickListener;
@@ -96,6 +99,7 @@ public final class NativeMapHost extends FrameLayout {
         overlay = new NavMapOverlay(context, map);   // draws only; touches fall through to the map (MapActivity contract)
         addView(overlay, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
         overlay.setOnCamera(this::onCameraPublished);   // the overlay owns map.setCameraListener and forwards it here
+        // (slice 5a: reinstallCameraHook() keeps this alive across nav start/stop, which overwrite the slot)
         map.setLongPressListener((lat, lng) -> { if (longPressListener != null) longPressListener.onLongPress(lat, lng); });
         tapDetector = new GestureDetector(context, new GestureDetector.SimpleOnGestureListener() {
             @Override public boolean onDown(MotionEvent e) { return true; }
@@ -118,6 +122,13 @@ public final class NativeMapHost extends FrameLayout {
                 return true;
             }
         });
+        // Slice 5a: the native app's turn-by-turn screen, exactly as MapActivity builds it (GONE until a trip starts;
+        // frosted glass samples this map). Added last so its sign/tray sit above pins and route overlay.
+        navView = new IosNavView(context);
+        navView.setVisibility(View.GONE);
+        navView.setGlassMap(map);
+        addView(navView, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
+        navView.setOnEnd(this::endNavigationFromView);
         DiagLog.log("host created density=" + density);
     }
 
@@ -137,7 +148,91 @@ public final class NativeMapHost extends FrameLayout {
     public void saveCamera(Bundle state) { map.saveCamera(state); }
     public void restoreCamera(Bundle state) { map.restoreCamera(state); }
     /** Releases tile work; does not end a live NavSession trip (same split as MapActivity.onDestroy). */
-    public void release() { cancelAnimation(true); if (tiles != null) { tiles.close(); tiles = null; } }
+    public void release() {
+        cancelAnimation(true);
+        navView.release();   // MapActivity.onDestroy: stops TTS/clock; a LIVE trip keeps running in NavService
+        reinstallCameraHook();
+        if (tiles != null) { tiles.close(); tiles = null; }
+    }
+
+    // ---------------------------------------------------------------- navigation (slice 5a, native app's live trips)
+    // Mirrors MapActivity.beginTrip/attachLive/enterNavMap/leaveNavMap/setOnEnd 1:1 (renderer-core MapActivity.java).
+    // Permissions, the one-time 'Getting There Safely' alert and the place card after End Route stay with the app UI.
+
+    /** destLat/destLng NaN and destName null when no live session was attached (the native demo trip). */
+    public interface NavigationEndListener { void onNavigationEnded(double destLat, double destLng, String destName); }
+    public void setNavigationEndListener(NavigationEndListener l) { navigationEndListener = l; }
+
+    /** Starts a live GPS trip (NavSession + NavService) to the destination; steps = iOS 'Steps' mode (no voice). */
+    public void startNavigation(double lat, double lng, String name, boolean steps) {
+        cancelAnimation(true);
+        NavSession s = NavSession.start(getContext(), lat, lng, name, steps);
+        attachLive(s);
+    }
+
+    /** Re-shows a live trip that is still running (Activity recreated, or reopened from the notification). */
+    public boolean resumeRunningNavigation() {
+        NavSession running = NavSession.current();
+        if (running == null || running.isEnded()) return false;
+        attachLive(running);
+        return true;
+    }
+
+    /** {lat, lng, name} of a trip that was running when the process died (MapActivity 'Resume Route to …'), or null. */
+    public Object[] savedTrip() { return NavSession.savedTrip(getContext()); }
+    public void clearSavedTrip() { NavSession.clearSavedTrip(getContext()); }
+
+    public boolean isNavigating() { return navView.isLive() || navView.getVisibility() == View.VISIBLE; }
+    /** Back closes the nav 'Voice & Settings' sheet first (MapActivity.onBackPressed). */
+    public boolean closeNavigationSettingsForBack() { return navView.closeSettingsForBack(); }
+    /** System bar bottom inset and whether 3-button navigation is present (MapActivity insets listener). */
+    public void setNavigationInsets(int bottom, int buttons) { navView.setNavigationInsets(bottom, buttons); }
+
+    private void attachLive(NavSession s) {
+        overlay.setDroppedPin(null);
+        if (!s.stepsOnly) enterNavMap();   // Steps mode stays on the flat map (rc1 simrc-0037)
+        navView.startLive(s, overlay);
+        reinstallCameraHook();   // startLive replaced the overlay's single camera slot with the compass redraw
+        DiagLog.log("host nav attach dest=" + s.destName + " steps=" + s.stepsOnly);
+    }
+
+    private void endNavigationFromView() {
+        NavSession ended = NavSession.current();   // read before the trip ends
+        navView.stop();   // ends the live trip (NavSession.end -> NavService stops)
+        reinstallCameraHook();   // stop() cleared the overlay camera slot
+        leaveNavMap();
+        overlay.setDroppedPin(null);
+        IosNavView.fade(navView, false);
+        DiagLog.log("host nav ended dest=" + (ended == null ? "demo" : ended.destName));
+        if (navigationEndListener != null) {
+            if (ended != null) navigationEndListener.onNavigationEnded(ended.destLat, ended.destLng, ended.destName);
+            else navigationEndListener.onNavigationEnded(Double.NaN, Double.NaN, null);
+        }
+    }
+
+    /** NavMapOverlay has ONE onCamera slot; IosNavView sets it to compass::invalidate in startLive and clears it in
+     * detachSession (called only from start/stop/release/startLive). Keep the host's camera events (pins, idle,
+     * move-started) AND the compass redraw by installing a combined hook after each of those calls. */
+    private void reinstallCameraHook() {
+        java.util.ArrayList<View> found = new java.util.ArrayList<>();
+        navView.findViewsWithText(found, "Compass", View.FIND_VIEWS_WITH_CONTENT_DESCRIPTION);
+        final View compass = found.isEmpty() ? null : found.get(0);
+        overlay.setOnCamera(() -> { onCameraPublished(); if (compass != null) compass.invalidate(); });
+    }
+
+    private void enterNavMap() {
+        if (modeBeforeNav >= 0) return;
+        modeBeforeNav = map.mode();
+        map.setMode(IosNavView.navMapMode(getContext().getSharedPreferences("ios-nav-settings", Context.MODE_PRIVATE), modeBeforeNav));
+        DiagLog.log("host nav map mode " + NativeMapView.MODE_NAMES[modeBeforeNav] + " -> " + NativeMapView.MODE_NAMES[map.mode()]);
+    }
+
+    private void leaveNavMap() {
+        if (modeBeforeNav < 0) return;
+        if (map.mode() != modeBeforeNav) map.setMode(modeBeforeNav);
+        else map.restoreModePitch();   // same mode: nav's tilt must not stay after the route
+        modeBeforeNav = -1;
+    }
 
     // ---------------------------------------------------------------- listeners
 

@@ -43,7 +43,21 @@
   creates casing (hidden, z2, #004DE9) + stroke (clickable, z1, #9CC9F5, tag=index) on the host; polyline click via
   NativeSlice1Map.setOnPolylineClickListener (moved out of the dead Google map setup into onCreate); route time labels are
   native markers with immutable Bitmap icons; LatLng.toGoogle deleted; every TODO(slice 3) resolved. Remaining guards:
-  slice 2 POI taps + browse location dot, slice 4 modes/styles/glass, slice 5 nav. NEXT: CI for the 3b commit; then slice 4.
+  slice 2 POI taps + browse location dot, slice 4 modes/styles/glass, slice 5 nav. Committed d1e56b8 (CI pending at write time).
+- 2026-12-07 ~16:10 USER: "Turn back on was already buil / If you could por it in" = turn-by-turn already exists in the
+  native app -> port it now (slice 5 moved ahead of slice 4).
+- SLICE 5a (map side, NativeMapHost): hosts the native IosNavView (GONE, setGlassMap) and mirrors MapActivity 1:1:
+  startNavigation(lat,lng,name,steps) = NavSession.start + attachLive (setDroppedPin(null), enterNavMap unless steps,
+  navView.startLive(s, overlay)); resumeRunningNavigation(); savedTrip/clearSavedTrip; isNavigating;
+  closeNavigationSettingsForBack; setNavigationInsets; NavigationEndListener(destLat,destLng,destName | NaN/null demo);
+  end = navView.stop + leaveNavMap + fade out. VERIFIED HAZARD: NavMapOverlay has ONE onCamera slot; IosNavView.startLive
+  sets it to compass::invalidate and detachSession (called only from start/stop/release/startLive) nulls it -> host would
+  lose camera events + pin redraw. Fix: reinstallCameraHook() after startLive/stop/release installs combined
+  (onCameraPublished + compass found by content description "Compass").
+  OPEN (5c): NavService notification PendingIntent targets MapActivity.class (renderer-core NavService.java:194) -> tapping
+  the trip notification opens the native DEMO activity, not this app. Needs a fix that keeps renderer-core byte-identical.
+  SLICE 5b (app): Codex plan /tmp/inu-codex5/plan.md -> GO starts native trip, safety alert + permissions, browse chrome
+  hidden while navigating, End -> place card, resume on create, back, insets.
   NEXT: then slice 2 (pins via
   NavGlLayer markers).
 - 2026-12-07 ~15:45 CI 47837617424 (7dbc572) GREEN: NativeMapHost compiles in :map.
