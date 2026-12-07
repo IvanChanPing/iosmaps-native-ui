@@ -101,6 +101,21 @@ final class NavSession {
         return current;
     }
 
+    /**
+     * iosmaps-native-ui slice 5d (2026-12-07, user: the trip must match the route picked in Directions): start a live
+     * trip that drives the GIVEN routes (routes[0] = the picked one, the rest = alternates), installed at once, instead
+     * of fetching a new route on the first GPS fix. The first accepted fix then goes straight to the engine (onLocation);
+     * if the car is off that route the normal reroute applies. Empty/unusable routes fall back to the normal fetch.
+     * Divergence from upstream iosmaps-native-test: this method + preRouted are the only additions.
+     */
+    static NavSession startWithRoutes(Context ctx, double lat, double lng, String name, boolean steps, List<NavRoute> routes) {
+        NavSession s = start(ctx, lat, lng, name, steps);
+        if (routes != null && !routes.isEmpty() && s.install(new ArrayList<>(routes), "picked in directions")) s.preRouted = true;
+        else DiagLog.log("iosnav session picked route unusable -> normal fetch");
+        return s;
+    }
+    private boolean preRouted;   // a picked route is installed; the first fix guides on it instead of fetching
+
     /** Saved destination of a trip that was running when the app process ended, or null. */
     static Object[] savedTrip(Context ctx) {
         SharedPreferences p = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
@@ -163,6 +178,13 @@ final class NavSession {
         lastFix = f; lastFixMs = f.timeMs;
         diagnosticAcceptedFixes++;
         if (phase == Phase.FAILED) { traceFix("waiting-retry", ageMs); return; }   // waiting for Try Again
+        if (phase == Phase.LOCATING && preRouted && engine != null) {   // slice 5d: drive the picked route
+            preRouted = false; traceFix("picked-route", ageMs);
+            lastRefreshMs = f.timeMs;
+            setPhase(Phase.GUIDING);
+            apply(engine.onFix(f), f);
+            return;
+        }
         if (phase == Phase.LOCATING) { traceFix("request-route", ageMs); requestRoute(f, false); return; }
         traceFix("accepted", ageMs);
         if (engine == null) { notifyListeners(); return; }

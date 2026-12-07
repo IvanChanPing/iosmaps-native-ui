@@ -170,6 +170,17 @@ public final class NativeMapHost extends FrameLayout {
         attachLive(s);
     }
 
+    /** Slice 5d: drive EXACTLY the route picked in Directions. routes = the previewed NativeRoutes set (same objects the
+     * preview drew), picked = its index; the others become the trip's alternates. Invalid input falls back to the
+     * normal native fetch (NavSession.startWithRoutes logs it) — never a silent different route. */
+    public void startNavigation(double lat, double lng, String name, boolean steps, java.util.List<NativeRoutes.Option> routes, int picked) {
+        cancelAnimation(true);
+        boolean ok = routes != null && picked >= 0 && picked < routes.size();
+        DiagLog.log("host nav start picked=" + picked + " of " + (routes == null ? 0 : routes.size()) + " ok=" + ok);
+        NavSession s = NavSession.startWithRoutes(getContext(), lat, lng, name, steps, ok ? NativeRoutes.ordered(routes, picked) : null);
+        attachLive(s);
+    }
+
     /** Re-shows a live trip that is still running (Activity recreated, or reopened from the notification). */
     public boolean resumeRunningNavigation() {
         NavSession running = NavSession.current();

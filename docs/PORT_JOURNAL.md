@@ -73,6 +73,15 @@
   Committed b130566; CI run 47865126516 = SUCCESS (compile only; not run on a device). NavLayout.kt/NavigationSession.kt
   confirmed deleted on GitHub (contents API 404). NEXT: 5c notification target, then slice 4 (modes/styles/glass),
   slice 2 leftovers (POI taps, browse location dot), slice 6 (drop Google deps).
+- 2026-12-07 ~16:45 USER: "It should definitely match the route you picked" + "The other things should be on a later list".
+  -> later items moved to docs/FIX_LATER.md (not being worked on). VERIFIED CAUSE of mismatch: Directions previews =
+  Google Routes API computeRoutes (Directions.kt:396); native trip = NavRoute.fetch -> AppleDirections (iOS directions.arpc)
+  fetched fresh on the first GPS fix (NavSession.onLocation LOCATING -> requestRoute). Two providers -> different routes.
+  SLICE 5d map side: new public map/.../NativeRoutes.java (fetchDrive -> Option{seconds,meters,name,label,points,steps,
+  hidden NavRoute}, main-thread callback); NavSession.startWithRoutes(ctx,lat,lng,name,steps,routes) installs routes[0]
+  (= picked) + alternates at once, preRouted flag makes the first fix guide on it (no fetch); NativeMapHost.startNavigation(
+  lat,lng,name,steps,routes,picked). RENDERER-CORE NOW DIVERGES from upstream iosmaps-native-test: NavSession.java only
+  (startWithRoutes + preRouted + one onLocation branch). Slice 5d app side: Codex plan /tmp/inu-codex6/plan.md.
   NEXT: then slice 2 (pins via
   NavGlLayer markers).
 - 2026-12-07 ~15:45 CI 47837617424 (7dbc572) GREEN: NativeMapHost compiles in :map.
