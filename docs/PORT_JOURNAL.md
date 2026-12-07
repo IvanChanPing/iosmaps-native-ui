@@ -15,7 +15,7 @@
   adapter over NativeMapHost with once-only finish/cancel, layout-deferred requests, null GoogleMap seam for later slices).
   Applied by /tmp/inu-scripts/apply_plan.py (in-memory replay, each OLD unique, abort on mismatch) - all 103 edits + 6
   deletions clean. Reviewed by me: both new files, NativeMapHost touch hook (#104-106), lifecycle-runtime-compose 2.11.0
-  VERIFIED on Google Maven. 30 TODO(slice N) markers. Keys/box address scans clean. NEXT: read CI; then slice 2 (pins via
+  VERIFIED on Google Maven. 30 TODO(slice N) markers. Keys/box address scans clean. CI run 47849451948 for 09cece8 = SUCCESS (compiles; not run on a device). NEXT: then slice 2 (pins via
   NavGlLayer markers).
 - 2026-12-07 ~15:45 CI 47837617424 (7dbc572) GREEN: NativeMapHost compiles in :map.
   USER: "a lot of that work was already done in the native app, right?" -> DECISION: maximise reuse of the native app's own
