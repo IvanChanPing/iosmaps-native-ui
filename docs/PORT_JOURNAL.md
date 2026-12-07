@@ -10,6 +10,13 @@
   (b) build the repo starting from iosmaps-rea (the UI app) and swap its map host to the native renderer;
   (c) model the layer's behaviour on REA findings of iOS Maps/VectorKit (use the running retained REA sessions, never one-shot), NOT on Google Map API semantics.
   ORDER: 1 copy iosmaps-rea app -> 2 add renderer-core (green commit) -> 3 remove Nav SDK + wire native nav -> 4 map layer from REA (last) -> 5 build, secret scan, push.
+- 2026-12-07 ~15:45 CI 47837617424 (7dbc572) GREEN: NativeMapHost compiles in :map.
+  USER: "a lot of that work was already done in the native app, right?" -> DECISION: maximise reuse of the native app's own
+  pieces; slices 2-3 draw pins/preview routes through NavGlLayer DrawList / NavMapOverlay (not new renderers), slice 5 =
+  IosNavView + NavSession as-is. Native app already has: gestures+zoom/tilt/glide tweens, NavMapOverlay (live route,
+  alternate-route tap, dropped pin, car, follow camera, northUp, live-route overview), IosNavView/NavSession, NavGlLayer
+  markers/lines, Map/3D/Flyover/Satellite modes, projection + setNavCamera. NOT present (why NativeMapHost exists): generic
+  animate/fit with callbacks, 4-edge padding, move-start/idle events, many tagged markers, preview-route collections.
 - 2026-12-07 ~15:30 SLICE 1a: map/src/main/java/com/iosmaps/renderer/demo/NativeMapHost.java (public FrameLayout in the
   renderer package; owns NativeMapView + NavMapOverlay + TileStore). Camera in Google units (zoom level, tilt deg, bearing
   deg cw), padded target, moveCamera, animateCamera (iOS EaseInEaseOut 0.42,0,0.58,1; default duration iOS
