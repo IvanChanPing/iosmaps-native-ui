@@ -351,8 +351,8 @@ final class NavMapOverlay extends View {
             // (int)(long): a plain (int) cast of an opaque ARGB colour stored as a double (> Integer.MAX_VALUE) clamps to
             // 0x7FFFFFFF = half-transparent white, which made the route line invisible against the roads (2026-12-06).
             // Colours: iOS native style 5430 Route-Line-Base-Nav-Light, P92 fill #1197FF, P93 casing #004DE9 (REA-decoded STYL).
-            casing.setStrokeWidth(w + 2 * wc[1] * unit); casing.setColor((int) (long) r.dbl("NAV_ROUTE_CASING_COLOR", (double) 0xFF004DE9L));   // iOS nav casing
-            route.setStrokeWidth(w); route.setColor((int) (long) r.dbl("NAV_ROUTE_COLOR", (double) 0xFF1197FFL));   // iOS nav fill
+            casing.setStrokeWidth(w + 2 * wc[1] * unit); casing.setColor((int) (long) r.dbl(mode("NAV_ROUTE_CASING_COLOR"), (double) (night() ? 0xFF369EFFL : 0xFF004DE9L)));   // iOS nav casing
+            route.setStrokeWidth(w); route.setColor((int) (long) r.dbl(mode("NAV_ROUTE_COLOR"), (double) (night() ? 0xFF0572F8L : 0xFF1197FFL)));   // iOS nav fill
             done.setStrokeWidth(w); done.setColor((int) (long) r.dbl("NAV_ROUTE_DONE_COLOR", (double) 0xFF9AA0A6L));
             List<double[]> pl = s.route.polyline;
             int carIdx = 0;
@@ -423,14 +423,94 @@ final class NavMapOverlay extends View {
      * light" (REA-decoded STYL): P92 fill #6EC1FC, P93 casing #3896F6; hooks NAV_ALT_ROUTE_COLOR, NAV_ALT_ROUTE_CASING_COLOR,
      * NAV_ALT_ROUTES (1 on / 0 off).
      */
+    /** Dark mode for the route colours (user 2026-12-07 "do dark mode too"): the phone's night mode, the same signal
+     * IosNavView.isNight uses. iOS dark nav styles, REA-decoded STYL (/tmp/navscreens/routeline*, altocc): 5434 fill
+     * #0572F8 casing #369EFF; occluded 5441 #106AC9 / #0B7BE3 a0.4; alternate 5484/5450 #5584BD / #508BCE; alternate
+     * occluded 5485/5452 #4975AD / #4896EF a0.2. Every live colour key reads KEY_DARK instead of KEY in dark mode. */
+    private boolean night() {
+        return (getResources().getConfiguration().uiMode & android.content.res.Configuration.UI_MODE_NIGHT_MASK)
+                == android.content.res.Configuration.UI_MODE_NIGHT_YES;
+    }
+    private String mode(String key) { return night() ? key + "_DARK" : key; }
+
     private void drawAlternates(Canvas c, NavSession s) {
         if (!showAlternates(s)) return;
         FlyoverRules r = FlyoverRules.INSTANCE;
         for (Paint p : new Paint[]{altRoute, altCasing}) { p.setStyle(Paint.Style.STROKE); p.setStrokeCap(Paint.Cap.ROUND); p.setStrokeJoin(Paint.Join.ROUND); }
-        altCasing.setStrokeWidth(casing.getStrokeWidth()); altCasing.setColor((int) (long) r.dbl("NAV_ALT_ROUTE_CASING_COLOR", (double) 0xFF3896F6L));
-        altRoute.setStrokeWidth(route.getStrokeWidth()); altRoute.setColor((int) (long) r.dbl("NAV_ALT_ROUTE_COLOR", (double) 0xFF6EC1FCL));
-        for (NavRoute a : s.alternates) strokeRange(c, a.polyline, 0, a.polyline.size(), altCasing);
-        for (NavRoute a : s.alternates) strokeRange(c, a.polyline, 0, a.polyline.size(), altRoute);
+        altCasing.setStrokeWidth(casing.getStrokeWidth()); altCasing.setColor((int) (long) r.dbl(mode("NAV_ALT_ROUTE_CASING_COLOR"), (double) (night() ? 0xFF508BCEL : 0xFF3896F6L)));
+        altRoute.setStrokeWidth(route.getStrokeWidth()); altRoute.setColor((int) (long) r.dbl(mode("NAV_ALT_ROUTE_COLOR"), (double) (night() ? 0xFF5584BDL : 0xFF6EC1FCL)));
+        // Only the parts that LEAVE the main route (user 2026-12-07 "one on top of the other, which one is the real line"):
+        // where an alternate runs along the same street its points differ slightly, so the pale line peeked out from under
+        // the main route. Shared stretches (both ends + midpoint within NAV_ALT_SHARED_M of the main line) are not drawn.
+        List<double[]> main = s.route.polyline;
+        if (altRunsFor != main) { altRuns.clear(); altRunsFor = main; }
+        double tol = r.dbl("NAV_ALT_SHARED_M", 12d);
+        if (tol != altRunsTol) { altRuns.clear(); altRunsTol = tol; }
+        for (Paint p : new Paint[]{altCasing, altRoute}) for (NavRoute a : s.alternates) {
+            int[] runs = altRuns.get(a.polyline);
+            if (runs == null) { runs = divergentRuns(a.polyline, main, tol); altRuns.put(a.polyline, runs); }
+            for (int i = 0; i + 1 < runs.length; i += 2) strokeRange(c, a.polyline, runs[i], runs[i + 1], p);
+        }
+    }
+    private final java.util.IdentityHashMap<List<double[]>, int[]> altRuns = new java.util.IdentityHashMap<>();
+    private List<double[]> altRunsFor;
+    private double altRunsTol = Double.NaN;
+
+    /** [from, to) point ranges of {@code alt} whose segments are NOT on {@code main} (within tolM metres). */
+    private static int[] divergentRuns(List<double[]> alt, List<double[]> main, double tolM) {
+        int n = alt.size();
+        if (n < 2 || main.size() < 2 || !(tolM > 0)) return new int[]{0, n};
+        boolean[] on = new boolean[n];
+        for (int i = 0; i < n; i++) on[i] = nearLine(alt.get(i)[0], alt.get(i)[1], main, tolM);
+        java.util.ArrayList<Integer> out = new java.util.ArrayList<>();
+        int start = -1;
+        for (int k = 0; k + 1 < n; k++) {
+            double[] a = alt.get(k), b = alt.get(k + 1);
+            boolean shared = on[k] && on[k + 1] && nearLine((a[0] + b[0]) / 2, (a[1] + b[1]) / 2, main, tolM);
+            if (!shared && start < 0) start = k;
+            if (shared && start >= 0) { out.add(start); out.add(k + 1); start = -1; }
+        }
+        if (start >= 0) { out.add(start); out.add(n); }
+        int[] runs = new int[out.size()];
+        for (int i = 0; i < runs.length; i++) runs[i] = out.get(i);
+        // User 2026-12-07 ("Now a gap"): a run used to begin at the alternate's LAST point within tolM of the main route,
+        // which can sit up to tolM off it, leaving a visible gap at the junction. Grow each run back (and forward) over the
+        // shared points, up to 3 x tolM of path, to the point that lies CLOSEST to the main route, so the pale line meets it.
+        // The extra piece runs under the main route (alternates are drawn first), so nothing new peeks out.
+        for (int r = 0; r + 1 < runs.length; r += 2) {
+            runs[r] = joinIndex(alt, main, runs[r], -1, 3 * tolM);
+            if (runs[r + 1] < n) runs[r + 1] = joinIndex(alt, main, runs[r + 1] - 1, +1, 3 * tolM) + 1;
+        }
+        return runs;
+    }
+    /** Walks from alt[i] in direction dir over at most maxPathM metres and returns the index closest to the main line. */
+    private static int joinIndex(List<double[]> alt, List<double[]> main, int i, int dir, double maxPathM) {
+        int best = i; double bestD = distToLine(alt.get(i)[0], alt.get(i)[1], main), path = 0;
+        for (int j = i + dir; j >= 0 && j < alt.size(); j += dir) {
+            double[] a = alt.get(j - dir), b = alt.get(j);
+            double mLng = 111320d * Math.cos(Math.toRadians(a[0]));
+            path += Math.hypot((b[0] - a[0]) * 111320d, (b[1] - a[1]) * mLng);
+            if (path > maxPathM) break;
+            double d = distToLine(b[0], b[1], main);
+            if (d < bestD) { bestD = d; best = j; }
+        }
+        return best;
+    }
+    private static boolean nearLine(double lat, double lng, List<double[]> line, double tolM) {
+        return distToLine(lat, lng, line) <= tolM;
+    }
+    private static double distToLine(double lat, double lng, List<double[]> line) {
+        double best = Double.MAX_VALUE;
+        double mLat = 111320d, mLng = 111320d * Math.cos(Math.toRadians(lat));
+        for (int j = 0; j + 1 < line.size(); j++) {
+            double[] p = line.get(j), q = line.get(j + 1);
+            double ax = (p[1] - lng) * mLng, ay = (p[0] - lat) * mLat, bx = (q[1] - lng) * mLng, by = (q[0] - lat) * mLat;
+            double dx = bx - ax, dy = by - ay, len2 = dx * dx + dy * dy;
+            double t = len2 > 0 ? Math.max(0, Math.min(1, -(ax * dx + ay * dy) / len2)) : 0;
+            double x = ax + t * dx, y = ay + t * dy;
+            best = Math.min(best, x * x + y * y);
+        }
+        return Math.sqrt(best);
     }
 
     /** Tap: the nearest alternate line within NAV_ALT_TAP_DP (24 dp) of the finger becomes the route. */
@@ -480,13 +560,15 @@ final class NavMapOverlay extends View {
             // routeHiddenPart colours (iOS occluded styles 5438-5443 light: fill #006DDC, casing #0031AC a0.4); the overall
             // faintness 0.2 is MEASURED from the real iOS capture simrc-0070 (line behind the building at The Embarcadero),
             // so defaults are fill 0x33006DDC and casing 0x140031AC (0.4 x 0.2). Only the main route and its casing.
-            int hidden = p == route ? puckColor("NAV_ROUTE_OCCLUDED_COLOR", 0x33006DDCL)
-                    : p == casing ? puckColor("NAV_ROUTE_OCCLUDED_CASING_COLOR", 0x140031ACL)
-                    // Alternate routes (user 2026-12-07: "secondary line colour thru buildings"): iOS runs alternate items
-                    // through the same depth passes (REA routeline4 section 2) but their occluded colour is NOT recovered, so
-                    // these defaults are OUR choice: the alternate blues at the main route's hidden faintness (0.2 / 0.08).
-                    : p == altRoute ? puckColor("NAV_ALT_ROUTE_OCCLUDED_COLOR", 0x336EC1FCL)
-                    : p == altCasing ? puckColor("NAV_ALT_ROUTE_OCCLUDED_CASING_COLOR", 0x143896F6L) : 0;
+            boolean dark = night();   // dark: occluded 5441 #106AC9 / #0B7BE3 a0.4, alternate 5452 #4975AD / #4896EF a0.2 (x0.2 alike)
+            int hidden = p == route ? puckColor(mode("NAV_ROUTE_OCCLUDED_COLOR"), dark ? 0x33106AC9L : 0x33006DDCL)
+                    : p == casing ? puckColor(mode("NAV_ROUTE_OCCLUDED_CASING_COLOR"), dark ? 0x140B7BE3L : 0x140031ACL)
+                    // Alternate routes (user 2026-12-07: "secondary line colour thru buildings"). VERIFIED by Codex from the
+                    // native stylesheet bytes (/tmp/navscreens/altocc/out/answer.md): Route-Line-Unselected.Nav-Occluded-Light
+                    // (style 5481 -> 5451) fill #3FA6EE a1, casing #1B7ADB a0.4; same Greater pass + zoom>15 gate as the main
+                    // route. The extra x0.2 faintness is the main route's measured on-screen factor (simrc-0070), applied alike.
+                    : p == altRoute ? puckColor(mode("NAV_ALT_ROUTE_OCCLUDED_COLOR"), dark ? 0x334975ADL : 0x333FA6EEL)
+                    : p == altCasing ? puckColor(mode("NAV_ALT_ROUTE_OCCLUDED_CASING_COLOR"), dark ? 0x0A4896EFL : 0x141B7ADBL) : 0;
             building.add(new NavGlLayer.Line(geo, from, to, p.getColor(), p.getStrokeWidth(), 0, 0, hidden));
             return;
         }
@@ -615,10 +697,19 @@ final class NavMapOverlay extends View {
         if (recording()) {
             float box = puckBox();   // square holding the iOS 192px puck art (disc + shadow + ring + arrow)
             String look = Math.round(box) + ":" + puckColor("NAV_PUCK_CIRCLE_COLOR", 0xFF007AFFL) + ":" + puckColor("NAV_PUCK_ARROW_COLOR", 0xFFFFFFFFL);
+            // behind a building: iOS occluded puck styles (REA arrowpuck answer, z16+, light and dark): circle #719DDF,
+            // circle and arrow opacity 0.6. Hooks NAV_PUCK_OCCLUDED_CIRCLE_COLOR / NAV_PUCK_OCCLUDED_ALPHA.
+            int occCircle = puckColor("NAV_PUCK_OCCLUDED_CIRCLE_COLOR", 0xFF719DDFL);
+            int occAlpha = Math.round(255f * (float) Math.max(0d, Math.min(1d, FlyoverRules.INSTANCE.dbl("NAV_PUCK_OCCLUDED_ALPHA", 0.6d))));
+            String occ = ":occ:" + occCircle + ":" + occAlpha;
             recordMarker("car-disc:" + look, lat, lng, box, box, 0.5f, 0.5f, Double.NaN,
-                    canvas -> drawCarDisc(canvas, rasterX, rasterY));
+                    canvas -> drawCarDisc(canvas, rasterX, rasterY), "car-disc:" + look + occ,
+                    canvas -> { int save = canvas.saveLayerAlpha(null, occAlpha);
+                        drawCarDisc(canvas, rasterX, rasterY, occCircle); canvas.restoreToCount(save); });
             recordMarker("car-arrow:" + look, lat, lng, box, box, 0.5f, 0.5f, courseDeg,
-                    canvas -> drawCarArrow(canvas, rasterX, rasterY));
+                    canvas -> drawCarArrow(canvas, rasterX, rasterY), "car-arrow:" + look + occ,
+                    canvas -> { int save = canvas.saveLayerAlpha(null, occAlpha);
+                        drawCarArrow(canvas, rasterX, rasterY); canvas.restoreToCount(save); });
             return;
         }
         if (!map.latLngToScreen(lat, lng, xy)) return;
@@ -662,12 +753,15 @@ final class NavMapOverlay extends View {
     /** Purpose/Visual: carPuckDisc — iOS blue (#007AFF) disc with its soft drop shadow, never rotated.
      * Invocation: Canvas path or one-time UI rasterization. Verification: javac + offline composite only. */
     private void drawCarDisc(Canvas c, float x, float y) {
+        drawCarDisc(c, x, y, puckColor("NAV_PUCK_CIRCLE_COLOR", 0xFF007AFFL));
+    }
+    private void drawCarDisc(Canvas c, float x, float y, int circle) {
         if (puckCircleArt == null) puckCircleArt = puckArt("ios_puck_circle.png");
         drawPuckArt(c, x, y, puckCircleArt, null);   // white disc + its soft shadow, as drawn
         // blue face only up to the middle of the white rim (r77 of 192): tinting the whole disc left a blue
         // anti-aliased sliver outside the rim (offline composite /tmp/navscreens/puck-android-preview.png)
         fill.setStyle(Paint.Style.FILL);
-        fill.setColor(puckColor("NAV_PUCK_CIRCLE_COLOR", 0xFF007AFFL));
+        fill.setColor(circle);
         c.drawCircle(x, y, puckBox() * 77f / 192f, fill);
     }
 
@@ -717,6 +811,20 @@ final class NavMapOverlay extends View {
      * Verification: ownership review/javac; Canvas-vs-texture filtering requires device comparison. */
     private void recordMarker(String key, double lat, double lng, float width, float height,
                               float ax, float ay, double course, java.util.function.Consumer<Canvas> painter) {
+        recordMarker(key, lat, lng, width, height, ax, ay, course, painter, null, null);
+    }
+    /** occKey/occPainter: optional "behind a building" artwork (same size/anchor), drawn by NavGlLayer's depth test. */
+    private void recordMarker(String key, double lat, double lng, float width, float height, float ax, float ay,
+                              double course, java.util.function.Consumer<Canvas> painter,
+                              String occKey, java.util.function.Consumer<Canvas> occPainter) {
+        Bitmap image = artworkFor(key, width, height, ax, ay, painter);
+        Bitmap occluded = occKey == null ? null : artworkFor(occKey, width, height, ax, ay, occPainter);
+        // the car puck (car-disc / car-arrow) lies on the map like the iOS badge; every other marker stays upright
+        building.add(new NavGlLayer.Marker(image, lat, lng, ax, ay, 0, 0, course,
+                key.startsWith("car-") && FlyoverRules.INSTANCE.dbl("NAV_PUCK_ON_GROUND", 1d) > 0d, occluded));
+    }
+    private Bitmap artworkFor(String key, float width, float height, float ax, float ay,
+                              java.util.function.Consumer<Canvas> painter) {
         usedArtwork.add(key);
         Bitmap image = artwork.get(key);
         if (image == null) {
@@ -729,9 +837,7 @@ final class NavMapOverlay extends View {
             if (image == null) throw new IllegalStateException("Navigation artwork allocation failed");
             artwork.put(key, image);
         }
-        // the car puck (car-disc / car-arrow) lies on the map like the iOS badge; every other marker stays upright
-        building.add(new NavGlLayer.Marker(image, lat, lng, ax, ay, 0, 0, course,
-                key.startsWith("car-") && FlyoverRules.INSTANCE.dbl("NAV_PUCK_ON_GROUND", 1d) > 0d));
+        return image;
     }
 
     @Override protected void onAttachedToWindow() {
