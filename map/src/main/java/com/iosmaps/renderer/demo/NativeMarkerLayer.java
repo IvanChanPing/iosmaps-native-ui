@@ -162,7 +162,7 @@ public final class NativeMarkerLayer extends View {
 
     /** Topmost visible clickable polyline within half its width plus the touch slop of (x, y), or null. */
     Polyline hitPolyline(float x, float y) {
-        if (polylines.isEmpty() || getVisibility() != VISIBLE) return null;   // hidden during nav: not tappable
+        if (polylines.isEmpty() || !tappable || getVisibility() != VISIBLE) return null;   // nav (fading or hidden): not tappable
         Collections.sort(polylines, LINE_ORDER);
         float slop = android.view.ViewConfiguration.get(getContext()).getScaledTouchSlop();
         for (int k = polylines.size() - 1; k >= 0; k--) {
@@ -186,6 +186,10 @@ public final class NativeMarkerLayer extends View {
         double cx = ax + t * dx - x, cy = ay + t * dy - y;
         return Math.sqrt(cx * cx + cy * cy);
     }
+
+    /** False from nav start (incl. the 0.45 s fade-out) until End Route: hidden or fading pins/lines are not tappable. */
+    private boolean tappable = true;
+    void setTappable(boolean t) { tappable = t; }
 
     private final List<Marker> markers = new ArrayList<>();
     private final Paint paint = new Paint(Paint.FILTER_BITMAP_FLAG | Paint.ANTI_ALIAS_FLAG);
@@ -240,7 +244,7 @@ public final class NativeMarkerLayer extends View {
 
     /** Topmost visible marker whose rotated bitmap box contains (x, y), or null. */
     Marker hit(float x, float y) {
-        if (getVisibility() != VISIBLE) return null;   // hidden during nav (host attachLive): not tappable
+        if (!tappable || getVisibility() != VISIBLE) return null;   // nav (fading or hidden, host attachLive): not tappable
         if (sortDirty) { Collections.sort(markers, ORDER); sortDirty = false; }
         for (int i = markers.size() - 1; i >= 0; i--) {
             Marker m = markers.get(i);

@@ -72,6 +72,7 @@ public final class NativeMapHost extends FrameLayout {
     private final NavMapOverlay overlay;
     private final IosNavView navView;
     private int modeBeforeNav = -1;
+    private static final long NAV_PREVIEW_FADE_MS = 450;   // iOS nav-entry transition 0.45 s (REA)
     private NavigationEndListener navigationEndListener;
     private final NativeMarkerLayer markers;
     private NativeMarkerLayer.MarkerClickListener markerClickListener;
@@ -216,7 +217,17 @@ public final class NativeMapHost extends FrameLayout {
         overlay.setDroppedPin(null);
         // User 2026-12-07 "Pins disappear in nav": browse pins and Directions preview lines (all on NativeMarkerLayer)
         // hide for the whole trip, incl. resume after Activity recreation; endNavigationFromView shows them again.
-        markers.setVisibility(View.GONE);
+        // User 2026-12-07 "the blue line drawn in the Directions card should seamlessly transition to the blue nav line":
+        // the nav route line (NavGlLayer, inside the GL map) is already drawn underneath this View, so the preview layer
+        // fades out over it instead of vanishing. 0.45 s ease-in-out = iOS ModeTransitionController.transitionDuration
+        // (REA Maps 24B156, memory reference_ios_nav_entry_transition_045s). With the picked route handed to the trip
+        // (startNavigation routes+picked) both lines share one geometry, so only the line style changes.
+        markers.setTappable(false);
+        markers.animate().cancel();
+        if (markers.getVisibility() == View.VISIBLE && markers.getAlpha() > 0f) {
+            markers.animate().alpha(0f).setDuration(NAV_PREVIEW_FADE_MS).setInterpolator(IosNavView.IOS_EASE_IN_OUT)
+                    .withEndAction(() -> { if (isNavigating()) markers.setVisibility(View.GONE); }).start();
+        } else markers.setVisibility(View.GONE);
         if (!s.stepsOnly) enterNavMap();   // Steps mode stays on the flat map (rc1 simrc-0037)
         navView.startLive(s, overlay);
         reinstallCameraHook();   // startLive replaced the overlay's single camera slot with the compass redraw
@@ -230,7 +241,8 @@ public final class NativeMapHost extends FrameLayout {
         leaveNavMap();
         overlay.setDroppedPin(null);
         IosNavView.fade(navView, false);
-        markers.setVisibility(View.VISIBLE);   // browse pins/routes back after End Route
+        markers.animate().cancel();
+        markers.setAlpha(1f); markers.setVisibility(View.VISIBLE); markers.setTappable(true);   // browse pins/routes back after End Route
         DiagLog.log("host nav ended dest=" + (ended == null ? "demo" : ended.destName));
         if (navigationEndListener != null) {
             if (ended != null) navigationEndListener.onNavigationEnded(ended.destLat, ended.destLng, ended.destName);

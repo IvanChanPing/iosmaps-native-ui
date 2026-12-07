@@ -81,7 +81,14 @@
   hidden NavRoute}, main-thread callback); NavSession.startWithRoutes(ctx,lat,lng,name,steps,routes) installs routes[0]
   (= picked) + alternates at once, preRouted flag makes the first fix guide on it (no fetch); NativeMapHost.startNavigation(
   lat,lng,name,steps,routes,picked). RENDERER-CORE NOW DIVERGES from upstream iosmaps-native-test: NavSession.java only
-  (startWithRoutes + preRouted + one onLocation branch). Slice 5d app side: Codex plan /tmp/inu-codex6/plan.md.
+  (startWithRoutes + preRouted + one onLocation branch). Slice 5d app side: Codex plan /tmp/inu-codex6/plan.md. 5d map side committed bcd12c1, CI 47881826527 SUCCESS.
+- 2026-12-07 ~17:00 USER: "the blue line drawn in the Directions card should seamlessly transition to the blue nav line".
+  NativeMapHost.attachLive now fades the preview layer (pins + preview lines) 1->0 over 450 ms IOS_EASE_IN_OUT (iOS
+  ModeTransitionController 0.45 s, REA) over the nav GL line drawn underneath, then GONE; setTappable(false) from start;
+  End restores alpha 1 + VISIBLE + tappable. With the 5d app side (picked route handed over) the geometries are identical.
+- 2026-12-07 ~17:00 USER: "Defer more work" (screenshot: session 89% used, context 79%) -> hand Codex more of the work
+  (planning, reviews, diff checks); Claude only applies via script, spot-checks, commits. NEXT: when /tmp/inu-codex6/rc
+  appears: apply_plan.py dry run -> --write -> ask Codex to review the applied diff -> gh-commit -> CI.
   NEXT: then slice 2 (pins via
   NavGlLayer markers).
 - 2026-12-07 ~15:45 CI 47837617424 (7dbc572) GREEN: NativeMapHost compiles in :map.
