@@ -293,7 +293,6 @@ fun MainScreen(
     onMapBottomInset: (Float) -> Unit = {}, // MapChrome: card height (dp) the map pads so Google's logo stays visible
     onDirectionsBounds: (Rect?) -> Unit = {},
     onMapLeadingBounds: (Rect) -> Unit = {},
-    onInteractionIdle: (Boolean) -> Unit = {},
     trafficOn: Boolean = false,             // Map Modes panel Traffic switch
     labelsOn: Boolean = true,               // Map Modes panel Labels switch
     onTrafficChange: (Boolean) -> Unit = {},
@@ -388,19 +387,6 @@ fun MainScreen(
         val cardInteractions = remember { MutableInteractionSource() }
         var cardDragging by remember { mutableStateOf(false) }
         var bodyScrolling by remember { mutableStateOf(false) }
-        // Purpose/Invocation: report a settled browse interval to the Activity's Navigator warm-up gate.
-        // Contract: snapshot reads observe IME, drag/settle, body fling and panel ownership; disposal closes the gate.
-        // Visual: no animation or input behavior changes. Verification: PSI/source; perf: warm-up spans on next phone run.
-        LaunchedEffect(cardState, density, onInteractionIdle) {
-            snapshotFlow {
-                !searching && query.isBlank() && !SearchCloseHold.active && !modePickerOpen &&
-                    PlaceSearch.selectedId == null && PlaceSearch.status == null && Directions.place == null && directionsVisibility.isIdle &&
-                    imeInsets.getBottom(density) == 0 && !cardDragging && !bodyScrolling && pendingClose == null && pendingSettleTarget == null &&
-                    !cardState.isAnimationRunning && cardState.targetValue == cardState.settledValue &&
-                    cardState.offset == cardState.anchors.positionOf(cardState.settledValue)
-            }.collect { onInteractionIdle(it) }
-        }
-        DisposableEffect(Unit) { onDispose { onInteractionIdle(false) } }
         LaunchedEffect(cardInteractions) {
             try {
                 cardInteractions.interactions.collect {

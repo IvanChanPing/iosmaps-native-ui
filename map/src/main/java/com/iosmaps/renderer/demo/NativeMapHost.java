@@ -185,8 +185,21 @@ public final class NativeMapHost extends FrameLayout {
     public boolean isNavigating() { return navView.isLive() || navView.getVisibility() == View.VISIBLE; }
     /** Back closes the nav 'Voice & Settings' sheet first (MapActivity.onBackPressed). */
     public boolean closeNavigationSettingsForBack() { return navView.closeSettingsForBack(); }
+    /** App Back historically ends the trip. Reuse the same view/service/listener path as End Route. */
+    public void endNavigation() { if (isNavigating()) endNavigationFromView(); }
     /** System bar bottom inset and whether 3-button navigation is present (MapActivity insets listener). */
     public void setNavigationInsets(int bottom, int buttons) { navView.setNavigationInsets(bottom, buttons); }
+    /** MapActivity pads its UI left/top/right and cancels bottom padding for the nav view.
+     * This host is already full-bleed: margin only the nav chrome; map/route pixels stay window-sized.
+     * Invocation: app system-inset dispatch. Existing two-argument callers retain their contract. */
+    public void setNavigationInsets(int left, int top, int right, int bottom, int buttons) {
+        LayoutParams lp = (LayoutParams) navView.getLayoutParams();
+        if (lp.leftMargin != left || lp.topMargin != top || lp.rightMargin != right || lp.bottomMargin != 0) {
+            lp.setMargins(left, top, right, 0);
+            navView.setLayoutParams(lp);
+        }
+        setNavigationInsets(bottom, buttons);
+    }
 
     private void attachLive(NavSession s) {
         overlay.setDroppedPin(null);

@@ -58,6 +58,18 @@
   the trip notification opens the native DEMO activity, not this app. Needs a fix that keeps renderer-core byte-identical.
   SLICE 5b (app): Codex plan /tmp/inu-codex5/plan.md -> GO starts native trip, safety alert + permissions, browse chrome
   hidden while navigating, End -> place card, resume on create, back, insets.
+  5a committed 03136ac (CI 47860952889 SUCCESS); pins hidden in nav 095a098 (CI 47861129527 SUCCESS) per user
+  "Pins disappear in nav" (marker layer GONE during trip incl. resume; hit tests ignore it while hidden).
+- 2026-12-07 ~16:25 SLICE 5b APPLIED (Codex plan /tmp/inu-codex5/plan.md: 41 edits + 2 new + 2 deleted, dry run + write OK,
+  full MainActivity diff reviewed). GO -> Drive-only gate (Walk/Cycle and multi-stop show a toast, no silent Drive) ->
+  place-ID resolve on a worker if no coords -> one-time 'Getting There Safely' (same text + prefs key safetyAck, app glass
+  PillDialog) -> location (+33 notifications, non-blocking) -> NativeMapHost.startNavigation. Avoid tolls/highways copied
+  to the native prefs keys. Browse chrome placed off-screen + semantics cleared while navigating; Back closes nav settings
+  else ends the trip (old app behaviour). End -> Directions.close + PlaceSearch.openPlace(destination). Resume: live
+  session re-attaches on create; process-death 'Resume Route to X' banner from savedTrip. NavigationSession.kt + NavLayout.kt
+  DELETED; Google nav deps still in build files (slice 6). Host gained endNavigation() + 5-int setNavigationInsets.
+  KNOWN GAPS (Codex table, plan.md L1277): native nav is drive-only/single destination, recomputes its own route (not the
+  previewed alternative), no forced night mode, notification tap still opens MapActivity (5c).
   NEXT: then slice 2 (pins via
   NavGlLayer markers).
 - 2026-12-07 ~15:45 CI 47837617424 (7dbc572) GREEN: NativeMapHost compiles in :map.

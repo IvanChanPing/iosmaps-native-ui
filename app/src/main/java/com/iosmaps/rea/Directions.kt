@@ -524,7 +524,9 @@ internal fun DirectionsPanel(presentation: DirectionsPresentation, interactive: 
                     val destinationStops = presentation.stops.drop(1)
                     val last = destinationStops.lastOrNull() ?: return@RouteRow
                     if (Directions.stops.first().placeId != null) Toast.makeText(context, "Navigation starts from your location", Toast.LENGTH_SHORT).show()
-                    val lastCoordinates = if (last.placeId == null) r.userPosition else if (last.placeId == place.id) place.lat to place.lon else null
+                    val lastCoordinates = if (last.placeId == null) r.userPosition
+                        else if (last.lat != null && last.lon != null) last.lat to last.lon
+                        else if (last.placeId == place.id) place.lat to place.lon else null
                     val multi = destinationStops.size > 1
                     Directions.onStartNavigation(NavigationRequest.forGo(last.placeId?.takeUnless(::isMarkedId), last.name, lastCoordinates, presentation.mode, r.routeToken,
                         if (multi) destinationStops.map { it.placeId?.takeUnless(::isMarkedId).orEmpty() } else emptyList(),
@@ -748,7 +750,7 @@ private fun DirPill(text: String, interactive: Boolean, onClick: () -> Unit) {
 
 /** Shared pop-in dialog shell (consumer: scaleIn 200 ms overshoot from 0.92, scaleOut 150 ms standard). */
 @Composable
-private fun PillDialog(open: Boolean, onDismiss: () -> Unit, content: @Composable () -> Unit) {
+internal fun PillDialog(open: Boolean, onDismiss: () -> Unit, content: @Composable () -> Unit) {
     val vis = remember { androidx.compose.animation.core.MutableTransitionState(false) }
     vis.targetState = open
     if (vis.currentState || vis.targetState) {

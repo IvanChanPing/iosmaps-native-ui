@@ -11,7 +11,7 @@ import com.iosmaps.renderer.demo.NativeMarkerLayer
 /** Temporary slice boundary. Camera, browse markers and Directions previews are native; later Google rendering is never constructed.
  * UI thread only. No opaque Google CameraUpdate is inspected or sent to the renderer. */
 internal class NativeSlice1Map(val host: NativeMapHost) {
-    // TODO(slice 2/4/5): POI/location, modes/snapshots and navigation stay guarded; browse pins and routes are native.
+    // TODO(slice 2/4): POI/location and modes/snapshots stay guarded; browse pins, routes and live navigation are native.
     val deferredGoogleMap: GoogleMap? = null
     val cameraPosition: CameraPosition get() = host.camera.let { CameraPosition(LatLng(it.lat, it.lng), it.zoom, it.tilt, it.bearing) }
     val minZoomLevel: Float get() = host.minZoomLevel()
@@ -121,17 +121,15 @@ internal class NativeSlice1Map(val host: NativeMapHost) {
             moveCamera(Slice1CameraUpdates.newCameraPosition(CameraPosition(LatLng(it[0], it[1]), it[2].toFloat(), it[3].toFloat(), it[4].toFloat())))
         }
     }
+    /** Native GO/resume invalidates both layout-deferred and active browse camera requests. */
+    fun cancelCamera() { begin() }
     fun pause() { begin(); host.onPause() }
     fun close() {
         closed = true; begin()
         host.setCameraListener(null); host.setLongPressListener(null); host.setTapListener(null)
         host.setMarkerClickListener(null); host.setPolylineClickListener(null)
-        host.setUserTouchListener(null); onUserTouch = {}
+        host.setUserTouchListener(null); host.setNavigationEndListener(null); onUserTouch = {}
         host.release()
     }
 }
 
-internal object Slice1Deferred {
-    // TODO(slice 5): enable only after NativeMapHost exposes the native trip/UI integration.
-    val navigation: Boolean get() = false
-}

@@ -21,9 +21,6 @@ import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Box
-import androidx.lifecycle.ViewModelProvider
-import com.google.android.libraries.navigation.NavigationApi
-import com.google.android.libraries.navigation.NavigationView
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
@@ -34,7 +31,6 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.flow.collectLatest
 import kotlin.math.roundToInt
 import androidx.core.content.ContextCompat
 import com.iosmaps.rea.Slice1CameraUpdates as CameraUpdateFactory
@@ -47,12 +43,11 @@ import androidx.activity.ComponentActivity
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.systemBars
-import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.runtime.remember
 import androidx.compose.ui.layout.onPlaced
 import androidx.compose.ui.layout.layout
+import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.viewinterop.AndroidView
@@ -65,53 +60,42 @@ import androidx.compose.ui.viewinterop.AndroidView
  * Slice 2b: result/marked/favourite/Home/Work pins use native markers. TODO(slice 2): POI clicks and location artwork.
  * Slice 3b: Directions casing/stroke pairs and route-time label markers use the native host.
  * TODO(slice 4): map modes/styles/traffic/colour scheme and glass snapshots.
- * TODO(slice 5): native turn-by-turn UI/session. SDK implementations remain behind explicit guards;
- * GO reports that deferral and does not create Google navigation or hide the browse screen.
+ * Slice 5b: GO and restored live trips attach native guidance on this host; app-owned safety,
+ * permissions, browse visibility and destination cards surround the native session.
  *
  * Diagnostics: every map stage auto-uploads to the box collector via [DiagLog]
  * (namespace iosmaps-map). Status: compile-only until built; on-device UNVERIFIED.
  */
 class MainActivity : ComponentActivity() {
     private var mapView: NativeMapHost? = null
-    // TODO(slice 5): retained Google nav branches compile, but no NavigationView is ever created.
-    private val deferredNavigationView: NavigationView? = null
     private var mapContainer: android.widget.FrameLayout? = null
     private var mapCallbacksCleanup: (() -> Unit)? = null
     private var cameraRoutes = emptyList<RouteOption>()
-    private var systemBarInsets = listOf(0, 0, 0, 0)
-    private var appliedGuidanceInsets: List<Int>? = null
-    private var guidanceFrameAt = 0L
-    private val navSession by lazy { ViewModelProvider(this)[NavigationSession::class.java] }
-    private var navUi by mutableStateOf<NavigationUi>(NavigationUi.Idle) // last rendered trip state
-    private var navigating by mutableStateOf(false) // any trip state -> iOS chrome hidden
-    private var browseIdle by mutableStateOf(false)
-    private var mapTilesLoaded by mutableStateOf(false)
-    private var mapMoving by mutableStateOf(false)
+    private var navigating by mutableStateOf(false) // Native trip shown -> browse chrome hidden.
     private val goHandler: (NavigationRequest) -> Unit = { startNavigation(it) }
-    private var navLayout: NavLayout? = null
-    private var lastSdkNight = false // listener reports current state on registration, including before a trip
-    // End/X: Google's nav-UI teardown (13-23 ms main thread) is deferred until the tilt-back camera move settles, so it never lands mid-animation.
-    private var uiTeardownPending = false
+    private var pendingNavigation by mutableStateOf<NavigationRequest?>(null)
+    private var nativeRequestGeneration = 0L
+    private var navPermissionPending = false
+    private var nativeDestination: PlaceResult? = null
+    private var safetyAlert by mutableStateOf(false)
+    private var savedNavigation by mutableStateOf<NavigationRequest?>(null)
     private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
     private var boundsSettle: Runnable? = null
-    private fun teardownNavUi() {
-        val mv = deferredNavigationView ?: return // TODO(slice 5): native nav teardown.
-        DiagLog.post("DBG/exit teardown pending=$uiTeardownPending navigating=$navigating sdkUi=${mv.isNavigationUiEnabled}")
-        if (!uiTeardownPending || navigating) return
-        uiTeardownPending = false
-        val started = System.nanoTime()
-        if (mv.isNavigationUiEnabled) FrameTrace.timed("setNavigationUiEnabled(false) deferred") { mv.setNavigationUiEnabled(false) } // DBG/frame
-        DiagLog.post("perf: guidance deferred SDK teardown=${(System.nanoTime() - started) / 1e6}ms")
-        if (navNight.resetAfterTeardown) { navNight.resetAfterTeardown = false; applyAppearance() }
+
+    // Register in the same order on every creation. Restored value state owns a delivered permission result.
+    private val navLocationPermission = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { result ->
+        DiagLog.post("native nav location permission result=$result")
+        userPositionCache.refreshPermission()
+        if (!navPermissionPending || isFinishing || isDestroyed) return@registerForActivityResult
+        navPermissionPending = false
+        if (hasLocationPermission()) beginNativeTrip()
+        else {
+            pendingNavigation = null
+            Toast.makeText(this, "Turn on Location Services to allow this app to determine your location.", Toast.LENGTH_LONG).show()
+        }
     }
-
-
-    private val navLocationPermission = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { r ->
-        DiagLog.post("nav location permission result=$r")
-        if (isFinishing || isDestroyed) return@registerForActivityResult
-        if (!navSession.permissionFinished()) return@registerForActivityResult
-        if (hasFineLocation()) navSession.initialize(this)
-        else navSession.permissionDenied(shouldShowRequestPermissionRationale(Manifest.permission.ACCESS_FINE_LOCATION))
+    private val navNotificationPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        DiagLog.post("native nav notification permission granted=$granted")
     }
     private var googleMap: NativeSlice1Map? = null // temporary field name; every camera call is native
     private var mapMode by mutableStateOf(MapMode.Explore)
@@ -198,9 +182,7 @@ class MainActivity : ComponentActivity() {
             mapContainer = container
             container.addView(mv, android.widget.FrameLayout.LayoutParams(-1, -1))
             androidx.core.view.ViewCompat.setOnApplyWindowInsetsListener(container) { _, insets ->
-                val bars = insets.getInsets(androidx.core.view.WindowInsetsCompat.Type.systemBars())
-                systemBarInsets = listOf(bars.left, bars.top, bars.right, bars.bottom)
-                applyGuidanceFrame()
+                applyNavigationInsets(insets)
                 insets
             }
         }
@@ -211,7 +193,6 @@ class MainActivity : ComponentActivity() {
         }
         mv.setCameraListener(object : NativeMapHost.CameraListener {
             override fun onMoveStarted(reason: Int) {
-                mapMoving = true
                 JankTrace.state("camera", when (reason) { NativeMapHost.REASON_GESTURE -> "gesture"; NativeMapHost.REASON_API_ANIMATION -> "api"; else -> "dev" }) // DBG/jankstats
                 if (reason == NativeMapHost.REASON_GESTURE) cancelPlaceFlight("gesture") // other animations: per-frame check in flyCameraTo
                 // MapChrome: a user drag while results are shown offers "Search here".
@@ -228,8 +209,8 @@ class MainActivity : ComponentActivity() {
                 finally { android.os.Trace.endSection() }
             }
             override fun onIdle() {
-                mapMoving = false
                 JankTrace.clear("camera") // DBG/jankstats
+                if (navigating) { publishCamera(map); return }
                 if (placeFlight != null) return // flying: skip weather/labels/glass snapshot until the last frame
                 refreshWeather(map.cameraPosition.target); publishCamera(map)
                 // Refresh results for the new area when a pan/zoom by the user ends (user 2026-12-05 "refresh when pan").
@@ -248,7 +229,7 @@ class MainActivity : ComponentActivity() {
                 if (PlaceSearch.selectedId == null) PlaceSearch.userProvider()?.let { (lat, lon) -> LookAroundState.prefetch(lat, lon) }
             }
         })
-        // TODO(slice 2/4/5): POI/location artwork, modes/snapshots and nav readiness stay deferred.
+        // TODO(slice 2/4): POI/location artwork and modes/snapshots stay deferred.
         // Do not fake Google's map-loaded callback from construction, layout, camera idle or tile arrival.
         GlassBackdrop.onImage = { trackGlass(map, mv) }
         wireMapChrome(map)
@@ -271,44 +252,31 @@ class MainActivity : ComponentActivity() {
         }
         drawRoutes(map, viewportChanged = true)
         if (hasLocationPermission()) enableMyLocation()
-        if (savedInstanceState == null) startOnUser(map)
-        lifecycleScope.launch { repeatOnLifecycle(Lifecycle.State.STARTED) { navSession.ui.collect { renderNav(it) } } }
-        // Purpose/Invocation: mapLoaded permits warm-up only after a continuous interaction-free browse interval.
-        // Contract: collectLatest cancels the quiet window for search/IME/drag/fling/camera/lifecycle changes;
-        // SDK acquisition and existing singleton/lease checks remain on main. No trip state is published.
-        // Visual: same browse UI and motion. Verification: PSI/caller review; perf: acquisition/ready spans await phone use.
-        lifecycleScope.launch { repeatOnLifecycle(Lifecycle.State.RESUMED) {
-            snapshotFlow { mapTilesLoaded && browseIdle && !mapMoving && !navigating }.collectLatest { idle ->
-                if (idle && Slice1Deferred.navigation) { // TODO(slice 5): no Google Navigator warm-up.
-                    kotlinx.coroutines.delay(LiveTune.navPrewarmIdleMs.coerceAtLeast(0L))
-                    if (!isFinishing && !isDestroyed && browseIdle && !mapMoving && !navigating) navSession.prewarm()
-                }
-            }
-        } }
+        mv.setNavigationEndListener { lat, lng, name -> nativeNavigationEnded(lat, lng, name) }
+        restoreNativeNavigation(savedInstanceState)
+        if (!navigating && pendingNavigation == null && savedInstanceState == null) startOnUser(map)
+        androidx.core.view.ViewCompat.requestApplyInsets(host)
         lifecycleScope.launch { repeatOnLifecycle(Lifecycle.State.STARTED) {
             snapshotFlow { MapsAppearance.mode to MapsAppearance.systemNight }.collect { applyAppearance() }
         } }
-        // TODO(slice 5): restore native trip UI after the native navigation host is exposed.
-        if (Slice1Deferred.navigation && navSession.initializing) navSession.initialize(this, replacePendingInitialization = true)
         setContent {
             androidx.compose.material3.MaterialTheme(colorScheme = if (MapsAppearance.night)
                 androidx.compose.material3.darkColorScheme() else androidx.compose.material3.lightColorScheme()) {
             // One map for browsing AND turn-by-turn; it is not inside MainScreen so hiding the chrome never re-parents it.
             Box(Modifier.fillMaxSize()) {
-            // While navigating, Google's NavigationView (no inset handling of its own) is kept inside the system-bar safe area so the turn card is not under the status bar and the ETA footer is not under the navigation bar.
+            // Native guidance owns chrome safe areas; the map and geographic overlay remain full-bleed.
             AndroidView(factory = { host }, modifier = Modifier.fillMaxSize().dbgMeasure("mapView").dbgDraw("mapView"))
             // TODO(slice 4): native renderer owns Flyover; the old Google overlay and cache-clear path are removed.
             run { // MainScreen stays composed + measured during a trip, only UNPLACED (not drawn, not touchable): End no longer rebuilds it (trace 2026-12-01: 172 ms frame)
             val dbgBorn = remember { System.nanoTime() } // DBG/frame
             val dbgOnce = remember { booleanArrayOf(false) } // DBG/frame
             // During a trip MainScreen is placed off-screen (x = 2w): its drawing stays cached, so End only moves it back (trace: re-placing from unplaced = 51 ms draw in the X frame).
-            Box(Modifier.fillMaxSize().dbgMeasure("MainScreen").dbgDraw("MainScreen").then(if (navigating) Modifier.layout { m, c -> val p = m.measure(c); layout(p.width, p.height) { p.place(p.width * 2, 0) } } else Modifier).onPlaced { if (!dbgOnce[0]) { dbgOnce[0] = true; FrameTrace.mark("MainScreen compose->first placed ${(System.nanoTime() - dbgBorn) / 1_000_000}ms") } }) { DbgCompose("MainScreen") { MainScreen(
+            Box(Modifier.fillMaxSize().dbgMeasure("MainScreen").dbgDraw("MainScreen").then(if (navigating) Modifier.clearAndSetSemantics {}.focusProperties { canFocus = false }.layout { m, c -> val p = m.measure(c); layout(p.width, p.height) { p.place(p.width * 2, 0) } } else Modifier).onPlaced { if (!dbgOnce[0]) { dbgOnce[0] = true; FrameTrace.mark("MainScreen compose->first placed ${(System.nanoTime() - dbgBorn) / 1_000_000}ms") } }) { DbgCompose("MainScreen") { MainScreen(
                 mapMode = mapMode,
                 locationState = locationState,
                 onMapModeSelected = { mapMode = it; if (it == MapMode.Driving) trafficOn = true; applyMapMode() },
                 onLocationTap = ::onLocationTap,
                 weather = weather,
-                onInteractionIdle = { browseIdle = it },
                 onDirectionsBounds = { bounds ->
                     // Trace 2026-12-01: during a trip MainScreen sits at x=2w, so boundsInWindow clips to an empty rect;
                     // storing it broke the exit fit (fell back to tilt-back) and re-fit the map again when the card returned.
@@ -342,73 +310,31 @@ class MainActivity : ComponentActivity() {
                 },
             ) {} } } }
             // Trip Back: composed AFTER MainScreen and only while navigating, so it registers last and outranks MainScreen's own Back handlers.
-            if (navigating) BackHandler { endNavigation() }
+            BackHandler(enabled = !navigating && pendingNavigation != null) {
+                nativeRequestGeneration++
+                pendingNavigation = null; navPermissionPending = false; safetyAlert = false
+            }
+            if (navigating) BackHandler {
+                mapView?.let { native ->
+                    if (!native.closeNavigationSettingsForBack()) native.endNavigation()
+                }
+            }
+            NativeNavigationPrompts(safetyAlert, {
+                getSharedPreferences("ios-nav-settings", MODE_PRIVATE).edit().putBoolean("safetyAck", true).apply()
+                safetyAlert = false
+                pendingNavigation?.let { requestNativeTrip(it) }
+            }, savedNavigation?.name, {
+                val request = savedNavigation
+                savedNavigation = null
+                if (request != null) startNavigation(request)
+            }, {
+                savedNavigation = null
+                mapView?.clearSavedTrip()
+            })
             }
             }
         }
         DiagLog.post("mainScreen set")
-    }
-
-    /** TODO(slice 5): preserve SDK-only setup until the native navigation UI/session bridge replaces it.
-     * Not invoked by slice 1b; no NavigationView instance is constructed. */
-    @Suppress("unused")
-    private fun wireDeferredGoogleNavigation(mv: NavigationView, savedInstanceState: Bundle?) {
-        if (!Slice1Deferred.navigation) return
-        // Google's layout API (must be set before onCreate): X on Google's ETA card, expandable settings sheet,
-        // volume button in the right column. See NavLayout.kt.
-        mv.setLayoutDelegate(NavLayout(
-            onRecenter = { googleMap?.deferredGoogleMap?.followMyLocation(GoogleMap.CameraPerspective.TILTED) },
-            onExit = { endNavigation() },
-            onReport = { if (mv.showReportIncidentsPanel() != true) DiagLog.post("nav report panel unavailable") },
-            onAudio = { mode ->
-                val gm = when (mode) {
-                    com.google.android.libraries.navigation.Navigator.AudioGuidance.SILENT -> com.google.android.libraries.navigation.AudioGuidanceSettings.GuidanceMode.SILENT
-                    com.google.android.libraries.navigation.Navigator.AudioGuidance.VOICE_ALERTS_ONLY -> com.google.android.libraries.navigation.AudioGuidanceSettings.GuidanceMode.VOICE_ALERTS_ONLY
-                    else -> com.google.android.libraries.navigation.AudioGuidanceSettings.GuidanceMode.VOICE_ALERTS_AND_GUIDANCE
-                }
-                navSession.activeNavigator?.setAudioGuidanceSettings(com.google.android.libraries.navigation.AudioGuidanceSettings.builder().setGuidanceMode(gm).build())
-            },
-            trafficOn = { googleMap?.deferredGoogleMap?.isTrafficEnabled == true },
-            onTraffic = { on -> googleMap?.deferredGoogleMap?.isTrafficEnabled = on },
-            // Same state the Map Modes panel uses, so the choice carries over after the trip.
-            satelliteOn = { mapMode == MapMode.Satellite },
-            onSatellite = { on -> mapMode = if (on) MapMode.Satellite else MapMode.Explore; applyMapMode() },
-            buildingsOn = { googleMap?.deferredGoogleMap?.isBuildingsEnabled == true },
-            onBuildings = { on -> LiveTune.buildings3d = on; googleMap?.deferredGoogleMap?.isBuildingsEnabled = on },
-        ).also { navLayout = it })
-        // Purpose/Visual: warm the Navigator while the existing browse camera and chrome stay unchanged.
-        // Invocation: before onCreate/attachment, only while the retained trip is Idle.
-        // Contract: SDK 8.1.0 has independent pending UI and camera-follow defaults. Pending UI=false
-        // suppresses navigation chrome; overview suppresses pending follow. With no SDK route loaded,
-        // overview defers without moving the camera. GO's explicit followMyLocation leaves overview.
-        // Verification: public API + SDK branches checked; cold-start/gesture/GO frame acceptance pending.
-        mv.setNavigationUiEnabled(false) // renderNav restores active trips and enables navigation for GO
-        if (navSession.ui.value == NavigationUi.Idle) mv.showRouteOverview()
-        mv.onCreate(savedInstanceState)
-        mv.addOnNightModeChangedListener { e ->
-            lastSdkNight = e.inNightMode()
-            if (navigating && MapsAppearance.mode == AppearanceMode.Auto) MapsAppearance.navigationNight = e.inNightMode()
-            navLayout?.setNight(MapsAppearance.night)
-            DiagLog.post("nav sdk nightMode=${e.inNightMode()} appearance=${MapsAppearance.mode}")
-        }
-        mv.setRecenterButtonEnabled(false) // rounded Re-center pill in NavLayout replaces Google's square one
-        mv.getMapAsync { map ->
-            map.setOnFollowMyLocationCallback(object : GoogleMap.OnCameraFollowLocationCallback {
-                override fun onCameraStartedFollowingLocation() {
-                    // Auto-uploaded acceptance signal; never repair the camera from this callback.
-                    DiagLog.post("nav camera following started navigating=$navigating")
-                    navLayout?.setRecenterVisible(false)
-                }
-                override fun onCameraStoppedFollowingLocation() { navLayout?.setRecenterVisible(navigating) }
-            })
-            map.uiSettings.isMyLocationButtonEnabled = false
-            // TODO(slice 4/5): preserve rendered-ready semantics; never substitute camera idle.
-            map.setOnMapLoadedCallback {
-                DiagLog.post("google mapLoaded (tiles rendered)")
-                googleMap?.let { snapshotGlassBackdrop(it, mv) }
-                mapTilesLoaded = true
-            }
-        }
     }
 
     /** Map Modes → Google map stand-in: Satellite = hybrid imagery, Driving = traffic layer, others = normal. */
@@ -433,36 +359,16 @@ class MainActivity : ComponentActivity() {
         DiagLog.post("applyMapMode ${mapMode.name} type=${map.mapType} traffic=${map.isTrafficEnabled} labels=$labelsOn buildings=${MapChromeState.buildings} styleOk=$styled")
     }
 
-    /** Purpose: apply profile appearance to both SDK modes without replacing the map or moving its camera.
-     * Invocation: profile preference/system changes, map readiness, navigation transition and resume/teardown.
-     * Contract: main thread; Maps SDK 8.1 setMapColorScheme owns browse colors. Manual navigation choices
-     * disable the light sensor; Auto preserves it. Auto reset waits for the existing nav teardown boundary.
-     * Visual: map and retained navigation panels agree with the shared chrome palette.
-     * Verification: SDK signatures/docs and Kotlin syntax; Android rendering/runtime still pending. */
+    /** Profile appearance continues to style Compose and the guarded slice-4 browse map.
+     * Native guidance owns its own system-configuration palette; no force-night API is exposed. */
     private fun applyAppearance() {
         val mode = MapsAppearance.mode
-        if (!navigating || mode != AppearanceMode.Auto) MapsAppearance.navigationNight = null
+        MapsAppearance.navigationNight = null
         if (!navigating) googleMap?.deferredGoogleMap?.setMapColorScheme(when (mode) {
             AppearanceMode.Night -> com.google.android.gms.maps.model.MapColorScheme.DARK
             AppearanceMode.Day -> com.google.android.gms.maps.model.MapColorScheme.LIGHT
             AppearanceMode.Auto -> com.google.android.gms.maps.model.MapColorScheme.FOLLOW_SYSTEM
         })
-        if (mode == AppearanceMode.Auto && navigating && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
-            MapsAppearance.navigationNight = lastSdkNight
-            navNight.start()
-        } else {
-            navNight.stop()
-            val mv = deferredNavigationView // TODO(slice 5): native force-night integration.
-            if (mode != AppearanceMode.Auto || mv?.isNavigationUiEnabled == false) {
-                navNight.resetAfterTeardown = false
-                mv?.setForceNightMode(when (mode) {
-                    AppearanceMode.Night -> com.google.android.libraries.navigation.ForceNightMode.FORCE_NIGHT
-                    AppearanceMode.Day -> com.google.android.libraries.navigation.ForceNightMode.FORCE_DAY
-                    AppearanceMode.Auto -> com.google.android.libraries.navigation.ForceNightMode.AUTO
-                })
-            }
-        }
-        navLayout?.setNight(MapsAppearance.night)
     }
 
     /**
@@ -483,6 +389,7 @@ class MainActivity : ComponentActivity() {
         placeFlight = null; a.cancel(); JankTrace.clear("flight"); DiagLog.post("camera flight cancel why=$why")
     }
     private fun flyCameraTo(map: NativeSlice1Map, dest: LatLng, z1: Float, label: String) {
+        if (navigating) return
         cancelPlaceFlight("new fly")
         val start = map.cameraPosition
         val d = FloatArray(1); android.location.Location.distanceBetween(start.target.latitude, start.target.longitude, dest.latitude, dest.longitude, d)
@@ -677,7 +584,7 @@ class MainActivity : ComponentActivity() {
         PlaceSearch.onResultsShown = { places, flyCamera ->
             dismissedPinIds.clear()
             showPins(places) { DiagLog.post("search pins=${pins.markers.size}") }
-            if (flyCamera) when (places.size) {
+            if (flyCamera && !navigating) when (places.size) {
                 0 -> Unit
                 1 -> flyCameraTo(map, LatLng(places[0].lat, places[0].lon), 16f, "result")
                 else -> {
@@ -794,7 +701,7 @@ class MainActivity : ComponentActivity() {
             }
             ((android.os.SystemClock.elapsedRealtimeNanos() - dbgT) / 1_000_000).let { if (it >= 4) { FrameTrace.mark("drawRoutes add ${rs.size} routes took ${it}ms (main thread)"); DiagLog.post("DBG/frame drawRoutes add ${rs.size} routes took ${it}ms") } } // DBG/frame
         }
-        if (navigating) return // map padding belongs to renderNav during a trip
+        if (navigating) return // Native guidance owns the trip viewport.
         if (Directions.place == null) {
             if (directionsPanelBounds == null) applyMapPadding(map, homeLeadingInset(), 0, 0, lastBottomInsetPx)
             return
@@ -827,14 +734,7 @@ class MainActivity : ComponentActivity() {
             val p = projection.toScreenLocation(it) ?: return@all false
             p.x >= side && p.x <= mv.width - side && p.y >= top && p.y <= mv.height - bottom
         }
-        if (!visible && exitFitActive) {
-            // Fresh routes landed mid exit move: let it finish, then re-check (its callback calls drawRoutes again).
-            exitFitWaiting = true; routeFitPending = false
-            // Exit: these are the routes that were on screen before the trip -> show them now, during the camera move,
-            // instead of hidden until the move ends and then re-drawn (trace: lines settled ~1.3 s after X).
-            routeMotion.finish()
-            DiagLog.post("DBG/exit fresh routes during exit fit -> fit deferred, lines shown now")
-        } else if (!visible) {
+        if (!visible) {
             val b = LatLngBounds.builder(); pts.forEach { b.include(it) }
             val token = routeMotionToken
             val fit = ++routeFitSeq; routeFitInFlight = fit
@@ -885,7 +785,7 @@ class MainActivity : ComponentActivity() {
         val mv = mapView ?: return
         val panel = directionsPanelBounds
         val padding = appliedMapPadding
-        if (Directions.place == null || panel == null || padding == null || routeFitPending) {
+        if (navigating || Directions.place == null || panel == null || padding == null || routeFitPending) {
             routeLabelKey = null
             routeLines.forEach { it.label?.isVisible = false }; return
         }
@@ -1107,207 +1007,186 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun hasFineLocation() = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
-
-    /** Purpose: Directions GO -> turn-by-turn on this same map (no new screen). One trip at a time.
-     * Verification: compile only; device run pending. */
+    /** GO retains one value request while resolving an ID, acknowledging safety or asking location.
+     * No Google token is applied to native routing. Unsupported mode/stops fail visibly before permissions.
+     * Native route errors stay in IosNavView; this Activity never infers trip death from missing data. */
     private fun startNavigation(request: NavigationRequest) {
-        if (!Slice1Deferred.navigation) { // TODO(slice 5): NativeMapHost native trip/UI bridge.
-            Toast.makeText(this, "Turn-by-turn navigation returns in slice 5", Toast.LENGTH_LONG).show()
+        if (isFinishing || isDestroyed || navigating || pendingNavigation != null || mapView?.isNavigating() == true) return
+        if (request.mode != TravelMode.Drive) {
+            Toast.makeText(this, "Native navigation currently supports Drive only. Walking and cycling details remain in Directions.", Toast.LENGTH_LONG).show()
             return
         }
-        DiagLog.post("DBG/nav startNavigation fine=${hasFineLocation()} navigating=$navigating ui=${navSession.ui.value.javaClass.simpleName} mapReady=${googleMap != null}")
-        if (isFinishing || isDestroyed) return
-        if (!navSession.bindRequest(request)) { DiagLog.post("nav go ignored: trip already active"); return }
-        DiagLog.post("nav go same-screen sdk=${NavigationApi.getNavSDKVersion()} mode=${request.mode?.name} hasPlaceId=${request.placeId != null} stops=${request.stopIds.size}")
-        FrameTrace.start(window, "go") // DBG/frame
-        if (hasFineLocation()) navSession.initialize(this) else requestNavLocation()
+        if (request.stopIds.size > 1) {
+            Toast.makeText(this, "Native navigation does not yet support multiple destination stops.", Toast.LENGTH_LONG).show()
+            return
+        }
+        pendingNavigation = request
+        savedNavigation = null
+        resolveNativeDestination(request)
     }
 
-    private fun requestNavLocation() {
-        if (isFinishing || isDestroyed || navSession.busy) return
-        navSession.permissionRequested()
-        navLocationPermission.launch(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION))
-    }
-
-    /** Purpose: Back (or an error) -> stop the trip and turn this map back into the browse map,
-     * flat and north-up, with the Directions sheet refetched (same as the old NavActivity return). */
-    /**
-     * NavNight — trip night mode from the ambient light sensor (user 2026-12-01: "night mode in nav should be based on
-     * light sensor"). Listens only while navigating + resumed; NavigationView.setForceNightMode(FORCE_NIGHT/FORCE_DAY)
-     * (API checked in navigation-8.1.0 jar). Hysteresis: night below LiveTune.navNightLux, day above navDayLux, and a
-     * change must hold for navNightHoldMs (tunnels/shade don't flicker it); first reading applies at once.
-     * Profile Auto enables this owner; manual Night/Day bypass it. Missing sensor uses SDK AUTO.
-     * Stop retains the current SDK mode until teardown reapplies the persisted preference.
-     */
-    private val navNight = object : android.hardware.SensorEventListener {
-        var resetAfterTeardown = false
-        private var on = false; private var night: Boolean? = null; private var pending: Boolean? = null; private var since = 0L
-        fun start() {
-            if (on || MapsAppearance.mode != AppearanceMode.Auto) return
-            val sm = getSystemService(android.hardware.SensorManager::class.java)
-            val s = sm?.getDefaultSensor(android.hardware.Sensor.TYPE_LIGHT)
-            if (s == null) { DiagLog.post("nav night: no light sensor -> AUTO"); deferredNavigationView?.setForceNightMode(com.google.android.libraries.navigation.ForceNightMode.AUTO); return }
-            on = true; night = null; pending = null
-            sm.registerListener(this, s, android.hardware.SensorManager.SENSOR_DELAY_NORMAL)
-            DiagLog.post("nav night: light sensor on (${s.name})")
+    /** Reuse PlaceSearch's real place parser/transport on a worker; no route-endpoint approximation.
+     * Generation and identity reject old replies after recreation, another request or destruction. */
+    private fun resolveNativeDestination(request: NavigationRequest) {
+        if (request.hasCoordinates) { requestNativeTrip(request); return }
+        val id = request.placeId
+        if (id.isNullOrBlank()) {
+            pendingNavigation = null
+            Toast.makeText(this, "This destination has no usable location.", Toast.LENGTH_LONG).show()
+            return
         }
-        fun stop() {
-            if (!on) return
-            on = false
-            getSystemService(android.hardware.SensorManager::class.java)?.unregisterListener(this)
-            // Exit trace 2026-12-01 (1 AM): resetting to AUTO here turned the map dark for ~0.7 s while the exit camera
-            // move ran (SDK nightMode=true until the nav UI teardown). Keep the last forced mode; AUTO after teardown.
-            night = null; resetAfterTeardown = true
-            DiagLog.post("nav night: light sensor off (AUTO after nav UI teardown)")
-        }
-        override fun onSensorChanged(e: android.hardware.SensorEvent) {
-            if (!on || MapsAppearance.mode != AppearanceMode.Auto) return
-            val lux = e.values[0]; val now = android.os.SystemClock.elapsedRealtime()
-            val want = when { lux < LiveTune.navNightLux -> true; lux > LiveTune.navDayLux -> false; else -> night ?: false }
-            if (want == night) { pending = null; return }
-            if (night != null) {
-                if (pending != want) { pending = want; since = now; return }
-                if (now - since < LiveTune.navNightHoldMs) return
+        val generation = ++nativeRequestGeneration
+        Toast.makeText(this, "Finding destination…", Toast.LENGTH_SHORT).show()
+        Thread {
+            val place = PlaceSearch.resolveNavigationPlace(id)
+            runOnUiThread {
+                if (isFinishing || isDestroyed || generation != nativeRequestGeneration || pendingNavigation !== request) return@runOnUiThread
+                if (place == null || !place.lat.isFinite() || !place.lon.isFinite() || place.lat !in -90.0..90.0 || place.lon !in -180.0..180.0) {
+                    pendingNavigation = null
+                    Toast.makeText(this, "This destination couldn't be located. Try GO again.", Toast.LENGTH_LONG).show()
+                } else {
+                    val resolved = request.copy(lat = place.lat, lon = place.lon, hasCoordinates = true)
+                    pendingNavigation = resolved
+                    requestNativeTrip(resolved)
+                }
             }
-            night = want; pending = null
-            MapsAppearance.navigationNight = want
-            navLayout?.setNight(want)
-            deferredNavigationView?.setForceNightMode(if (want) com.google.android.libraries.navigation.ForceNightMode.FORCE_NIGHT else com.google.android.libraries.navigation.ForceNightMode.FORCE_DAY)
-            DiagLog.post("nav night: lux=$lux -> ${if (want) "NIGHT" else "DAY"}")
-        }
-        override fun onAccuracyChanged(s: android.hardware.Sensor?, a: Int) = Unit
+        }.start()
     }
-    private var exitFitActive = false // exit overview move running: drawRoutes must not start its own fit
-    private var exitFitWaiting = false // fresh routes arrived during the exit move -> re-check after it
-    /** One camera move from the trip view to the Directions route overview; false = no route/panel (caller tilts back). */
-    private fun exitFitToRoute(): Boolean {
-        val map = googleMap ?: return false; val mv = mapView ?: return false
-        val panel = directionsPanelBounds ?: return false
-        val r = Directions.routes.getOrNull(Directions.selected) ?: return false
-        if (Directions.place == null || r.points.isEmpty() || mv.width <= 0 || mv.height <= 0) return false
-        val d = resources.displayMetrics.density
-        val origin = IntArray(2); mv.getLocationInWindow(origin)
-        val side = (24 * d).toInt(); val top = (100 * d).toInt(); val fitMargin = (32 * d).toInt()
-        val bottom = (origin[1] + mv.height - panel.top).toInt().coerceIn(0, mv.height)
-        if (mv.width <= side * 2 + fitMargin * 2 || mv.height <= top + bottom + fitMargin * 2) { DiagLog.post("DBG/exit single fit skipped: no room panel=$panel mv=${mv.width}x${mv.height} bottom=$bottom"); return false }
-        applyMapPadding(map, side, top, side, bottom)
-        val b = LatLngBounds.builder(); r.points.forEach { b.include(LatLng(it.first, it.second)) }
-        val fit = ++routeFitSeq; routeFitInFlight = fit; exitFitActive = true; exitFitWaiting = false
-        DiagLog.post("DBG/exit 3 single fit seq=$fit pts=${r.points.size} ms=${LiveTune.exitFitMs} pad=$side/$top/$bottom")
-        val done = { how: String ->
-            DiagLog.post("DBG/exit fit $how seq=$fit waiting=$exitFitWaiting")
-            // Posted: onCancel runs inside the next animateCamera; camera work there throws (2026-12-01 crash).
-            mapView?.post {
-                if (fit == routeFitSeq) routeFitInFlight = 0
-                exitFitActive = false
-                teardownNavUi()
-                if (exitFitWaiting) { exitFitWaiting = false; googleMap?.let { drawRoutes(it, viewportChanged = true) } }
+
+    /** MapActivity's exact gate: safety first, then either location grant; notifications never block.
+     * The same combined location/notification request is used when location is absent on API 33+. */
+    private fun requestNativeTrip(request: NavigationRequest) {
+        if (isFinishing || isDestroyed || pendingNavigation !== request || navigating) return
+        if (!lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+            // Restored onCreate work cannot launch permissions yet; foreground entry protects the location service.
+            lifecycleScope.launch {
+                var delivered = false
+                repeatOnLifecycle(Lifecycle.State.STARTED) {
+                    if (!delivered) { delivered = true; requestNativeTrip(request) }
+                }
             }
+            return
         }
-        map.animateCamera(CameraUpdateFactory.newLatLngBounds(b.build(), fitMargin), LiveTune.exitFitMs, object : GoogleMap.CancelableCallback {
-            override fun onFinish() { done("finish") }
-            override fun onCancel() { done("cancel") }
-        })
-        return true
-    }
-    private fun endNavigation() {
-        DiagLog.post("DBG/nav endNavigation navigating=$navigating")
-        if (!navigating) return
-        DiagLog.post("nav end (same screen) from=${navUi.javaClass.simpleName}")
-        navLayout?.setRecenterVisible(false)
-        FrameTrace.start(window, "end") // DBG/frame
-        DiagLog.post("DBG/exit 1 endTrip")
-        navSession.endTrip()
-        DiagLog.post("DBG/exit 2 renderNav ui=${navSession.ui.value.javaClass.simpleName}")
-        renderNav(navSession.ui.value)
-        // Exit "hang" (trace 2026-12-01): tilt-back was cancelled ~140 ms in by the fresh-routes fit, and the deferred
-        // Google UI teardown (52 ms stall) ran in that same frame. Now: ONE move straight to the route overview
-        // (newLatLngBounds = bearing 0 + tilt 0 per CameraUpdateFactory docs); fresh routes wait for it; teardown after it.
-        if (exitFitToRoute()) { DiagLog.post("DBG/exit 4 directions refetch"); Directions.navigationReturned(); DiagLog.post("DBG/exit 5 done"); return }
-        DiagLog.post("DBG/exit 3 camera tilt-back map=${googleMap != null}")
-        googleMap?.let { m -> m.animateCamera(CameraUpdateFactory.newCameraPosition(CameraPosition.Builder(m.cameraPosition).tilt(0f).bearing(0f).build()), object : GoogleMap.CancelableCallback {
-            // Crash 2026-12-01 (CrashTrace+ACRA): onCancel runs synchronously inside the NEXT animateCamera (route fit);
-            // setNavigationUiEnabled(false) moves the camera -> SDK throws "Camera moved during a cancellation".
-            // Google: do not update/animate the camera from within a cancel callback -> run the teardown after it returns.
-            override fun onFinish() { DiagLog.post("DBG/exit camera finish"); mapView?.post { teardownNavUi() } }
-            override fun onCancel() { DiagLog.post("DBG/exit camera cancel"); mapView?.post { teardownNavUi() } }
-        }) }
-        DiagLog.post("DBG/exit 4 directions refetch")
-        Directions.navigationReturned()
-        DiagLog.post("DBG/exit 5 done")
-    }
-
-    /**
-     * Purpose: drive the ONE map between browse and navigation from the retained trip state.
-     * Invocation: session StateFlow (STARTED), map-ready (force), endNavigation.
-     * Contract: Idle = browse (SDK nav UI off, iOS chrome shown). Any trip state hides the iOS chrome.
-     * Guiding turns the SDK nav UI on in place and swings the camera into the SDK's tilted follow view
-     * (Google Maps-style "reorient into nav", no new screen). Error = system toast + back to browse.
-     * Verification: NavigationView/GoogleMap API contracts read 2026-12-01 + compile; on-device look UNVERIFIED.
-     */
-    private fun renderNav(state: NavigationUi, force: Boolean = false) {
-        DiagLog.post("DBG/nav renderNav state=${state.javaClass.simpleName} prev=${navUi.javaClass.simpleName} force=$force mapReady=${googleMap != null} sdkUiNow=${deferredNavigationView?.isNavigationUiEnabled}")
-        val changed = force || state != navUi
-        navUi = state
-        navigating = state != NavigationUi.Idle
-        applyAppearance() // manual profile preference or existing Auto light-sensor behavior
-        val mv = deferredNavigationView ?: return // TODO(slice 5): native navigation UI.
-        // Smoothness (frame trace 2026-12-01): the SDK turns its own nav UI ON when the navigator connects (during Loading).
-        // Forcing it OFF for Loading and back ON at Guiding rebuilt Google's whole nav UI right as the camera tilted
-        // (5 frames of 31-72 ms at +482..+625 ms). Keep it on for the whole trip so it is built while the route loads.
-        val sdkUi = navigating && state !is NavigationUi.Error
-        if (changed) FrameTrace.mark("render ${state.javaClass.simpleName}") // DBG/frame
-        val host = mapContainer
-        val transitionStarted = System.nanoTime()
-        if (Build.VERSION.SDK_INT >= 29) host?.suppressLayout(true)
-        try {
-        applyGuidanceFrame()
-        // Loading owns padding once; Guiding changes only following, without another viewport/layout mutation.
-        if (sdkUi) googleMap?.let { applyMapPadding(it, 0, 0, 0, 0) }
-        if (mv.isNavigationUiEnabled != sdkUi) {
-            if (sdkUi) FrameTrace.timed("setNavigationUiEnabled(true)") { mv.setNavigationUiEnabled(true) } // DBG/frame
-            // End/X: nav UI disappears in this frame; Google's 13-23 ms teardown runs next frame (guarded: a new trip cancels it).
-            else { navLayout?.hideNow(); uiTeardownPending = true; mv.postDelayed({ teardownNavUi() }, LiveTune.exitFitMs + 300L) } // teardown runs when the End camera move settles (endNavigation), 600 ms fallback
+        if (!getSharedPreferences("ios-nav-settings", MODE_PRIVATE).getBoolean("safetyAck", false)) {
+            safetyAlert = true
+            return
         }
-        } finally { if (Build.VERSION.SDK_INT >= 29) host?.suppressLayout(false) }
-        if (changed) DiagLog.post("perf: guidance frame+SDK transition state=${state.javaClass.simpleName} main=${(System.nanoTime() - transitionStarted) / 1e6}ms")
-        if (state is NavigationUi.Error && changed) {
-            DiagLog.post("nav error -> toast + browse: ${state.message}")
-            Toast.makeText(this, state.message, Toast.LENGTH_LONG).show()
-            endNavigation(); return
-        }
-        if (navigating && state !is NavigationUi.Error) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        val map = googleMap ?: return
-        if (!changed) return
-        DiagLog.post("nav render ${state.javaClass.simpleName} sdkUi=$sdkUi")
-        when (state) {
-            NavigationUi.Guiding -> { FrameTrace.timed("followMyLocation(TILTED)") { map.deferredGoogleMap?.followMyLocation(GoogleMap.CameraPerspective.TILTED) } } // DBG/frame
-            is NavigationUi.Loading -> drawRoutes(map) // removes app-drawn Directions lines
-            is NavigationUi.Error -> Unit
-            NavigationUi.Idle -> Unit
+        if (hasLocationPermission()) {
+            if (Build.VERSION.SDK_INT >= 33 && ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                navNotificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+            beginNativeTrip()
+        } else if (!navPermissionPending) {
+            navPermissionPending = true
+            val permissions = mutableListOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
+            if (Build.VERSION.SDK_INT >= 33) permissions += Manifest.permission.POST_NOTIFICATIONS
+            navLocationPermission.launch(permissions.toTypedArray())
         }
     }
 
-    /** Purpose/Invocation: renderNav or real system-inset changes set the retained NavigationView's margins once.
-     * Contract: UI thread; equal four-edge values never reassign LayoutParams. The map is never detached/reparented.
-     * Visual: equivalent to the former conditional systemBars padding. Verification: PSI/source; native layout span pending. */
-    private fun applyGuidanceFrame() {
-        val mv = mapView ?: return
-        // Backup when no inset dispatch has reached the listener yet (same pattern as NavLayout attach): read root insets directly.
-        if (navigating && systemBarInsets.all { it == 0 }) mapContainer?.let { c ->
-            androidx.core.view.ViewCompat.getRootWindowInsets(c)?.getInsets(androidx.core.view.WindowInsetsCompat.Type.systemBars())
-                ?.let { bars -> systemBarInsets = listOf(bars.left, bars.top, bars.right, bars.bottom) }
+    /** Only an explicit accepted GO reaches the native host; LOCATING/FAILED/ARRIVED remain visible trips.
+     * Cancel pending browse geometry/camera work before the host attaches its live camera/session. */
+    private fun beginNativeTrip() {
+        val request = pendingNavigation ?: return
+        val native = mapView ?: return
+        if (isFinishing || isDestroyed || navigating || !request.hasCoordinates || !hasLocationPermission()) return
+        if (!getSharedPreferences("ios-nav-settings", MODE_PRIVATE).getBoolean("safetyAck", false)) { safetyAlert = true; return }
+        pendingNavigation = null; navPermissionPending = false; safetyAlert = false
+        nativeDestination = destinationPlace(request)
+        // Same keys consumed by NavSession.options and IosNavView's own Avoid controls.
+        getSharedPreferences("ios-nav-settings", MODE_PRIVATE).edit()
+            .putBoolean("MapsDefaultAvoidTollsKey", request.avoidTolls)
+            .putBoolean("MapsDefaultAvoidHighwaysKey", request.avoidHighways).apply()
+        prepareNativeTrip()
+        Toast.makeText(this, "Native navigation calculates a new driving route to this destination; it may differ from the preview.", Toast.LENGTH_LONG).show()
+        native.startNavigation(request.lat, request.lon, request.name, false)
+        DiagLog.post("native nav started")
+    }
+
+    private fun prepareNativeTrip() {
+        navigating = true
+        cancelPlaceFlight("native navigation")
+        boundsSettle?.let { mainHandler.removeCallbacks(it) }; boundsSettle = null
+        routeFitSeq++; routeFitInFlight = 0
+        googleMap?.cancelCamera()
+        googleMap?.let { drawRoutes(it); applyMapPadding(it, 0, 0, 0, 0) }
+        window.currentFocus?.clearFocus()
+        mapContainer?.let { androidx.core.view.ViewCompat.getWindowInsetsController(it)?.hide(androidx.core.view.WindowInsetsCompat.Type.ime()) }
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+    }
+
+    /** Native End Route has already ended the session and restored its browse mode before this callback.
+     * Close Directions, then use the existing PlaceSearch path; never refetch a route overview on End. */
+    private fun nativeNavigationEnded(lat: Double, lng: Double, name: String?) {
+        nativeRequestGeneration++
+        pendingNavigation = null; navPermissionPending = false; safetyAlert = false; savedNavigation = null
+        val retained = nativeDestination
+        nativeDestination = null
+        navigating = false
+        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        Directions.close()
+        applyAppearance()
+        if (lat.isFinite() && lng.isFinite() && lat in -90.0..90.0 && lng in -180.0..180.0) {
+            val place = retained?.takeIf { it.lat == lat && it.lon == lng }
+                ?: PlaceResult("marked:$lat,$lng", name ?: "Destination", null, null, lat, lng)
+            PlaceSearch.openPlace(place)
+        } else DiagLog.post("native nav ended without a live destination") // Native demo sentinel; never send NaN to PlaceSearch.
+    }
+
+    private fun destinationPlace(request: NavigationRequest): PlaceResult =
+        PlaceSearch.results.firstOrNull { it.id == request.placeId && it.lat == request.lat && it.lon == request.lon }
+            ?: PlaceResult(request.placeId ?: "marked:${request.lat},${request.lon}", request.name, null, null, request.lat, request.lon)
+
+    /** Save only values needed before native attachment; no Activity/View/token is serialized.
+     * ActivityResultRegistry retains launched permission delivery; the explicit flag prevents a second prompt. */
+    private fun saveNativeRequest(request: NavigationRequest): Bundle = Bundle().apply {
+        putString("id", request.placeId); putString("name", request.name)
+        putDouble("lat", request.lat); putDouble("lng", request.lon)
+        putBoolean("tolls", request.avoidTolls); putBoolean("highways", request.avoidHighways)
+    }
+    private fun readNativeRequest(state: Bundle): NavigationRequest = NavigationRequest.forGo(
+        state.getString("id"), state.getString("name").orEmpty(),
+        state.getDouble("lat", Double.NaN) to state.getDouble("lng", Double.NaN), TravelMode.Drive, null,
+        emptyList(), emptyList(), emptyList(), emptyList(), state.getBoolean("tolls"), state.getBoolean("highways"))
+
+    /** Reattach the process session before offering process-death resumption; do not start a duplicate trip.
+     * A pending permission/consent request is restored only when no live trip exists. */
+    private fun restoreNativeNavigation(state: Bundle?) {
+        val native = mapView ?: return
+        nativeDestination = state?.getBundle("native.active")?.let { destinationPlace(readNativeRequest(it)) }
+        googleMap?.cancelCamera()
+        googleMap?.let { applyMapPadding(it, 0, 0, 0, 0) }
+        if (native.resumeRunningNavigation()) {
+            // Attachment already owns the camera; only change app visibility/flags after this point.
+            navigating = true
+            googleMap?.let { drawRoutes(it) }
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            return
         }
-        val next = if (navigating) systemBarInsets else listOf(0, 0, 0, 0)
-        if (next == appliedGuidanceInsets) return
-        val params = mv.layoutParams as? android.widget.FrameLayout.LayoutParams ?: return
-        params.setMargins(next[0], next[1], next[2], next[3])
-        guidanceFrameAt = System.nanoTime()
-        mv.layoutParams = params
-        appliedGuidanceInsets = next
-        DiagLog.post("perf: guidance map frame requested insets=$next navigating=$navigating")
+        pendingNavigation = state?.getBundle("native.pending")?.let { readNativeRequest(it) }
+        navPermissionPending = pendingNavigation != null && state?.getBoolean("native.permission") == true
+        val pending = pendingNavigation
+        if (pending != null) {
+            if (!navPermissionPending) resolveNativeDestination(pending)
+            return
+        }
+        val saved = native.savedTrip() ?: return
+        // NativeMapHost delegates the exact Object[]{Double latitude, Double longitude, String name} contract.
+        val lat = saved[0] as Double; val lng = saved[1] as Double; val name = saved[2] as String
+        if (lat.isFinite() && lng.isFinite() && lat in -90.0..90.0 && lng in -180.0..180.0) {
+            val settings = getSharedPreferences("ios-nav-settings", MODE_PRIVATE)
+            savedNavigation = NavigationRequest.forGo(null, name, lat to lng, TravelMode.Drive, null,
+                emptyList(), emptyList(), emptyList(), emptyList(),
+                settings.getBoolean("MapsDefaultAvoidTollsKey", false), settings.getBoolean("MapsDefaultAvoidHighwaysKey", false))
+        }
+    }
+
+    /** Mirror MapActivity tappable-element detection: gesture navigation protects tray geometry;
+     * three-button navigation protects controls by the full bottom system-bar inset. */
+    private fun applyNavigationInsets(insets: androidx.core.view.WindowInsetsCompat) {
+        val bars = insets.getInsets(androidx.core.view.WindowInsetsCompat.Type.systemBars())
+        val buttons = if (Build.VERSION.SDK_INT >= 29) insets.getInsets(androidx.core.view.WindowInsetsCompat.Type.tappableElement()).bottom else bars.bottom
+        mapView?.setNavigationInsets(bars.left, bars.top, bars.right, bars.bottom, if (buttons > 0) bars.bottom else 0)
     }
 
     private fun onLocationTap() {
@@ -1357,6 +1236,7 @@ class MainActivity : ComponentActivity() {
 
     private fun moveTo(loc: Location) {
         userPositionCache.accept(loc)
+        if (navigating) return
         DiagLog.post("centre on ${loc.provider} acc=${loc.accuracy}")
         googleMap?.animateCamera(CameraUpdateFactory.newLatLngZoom(LatLng(loc.latitude, loc.longitude), 15f))
         locationState = LocationState.Following
@@ -1374,11 +1254,12 @@ class MainActivity : ComponentActivity() {
             userPositionCache.refreshPermission()
         }
     }
-    override fun onPause() { PerfHint.stop(); navNight.stop(); cancelPlaceFlight("pause"); googleMap?.pause(); super.onPause() }
+    override fun onPause() { PerfHint.stop(); cancelPlaceFlight("pause"); googleMap?.pause(); super.onPause() }
     // [C3/B02] Stop invalidates pending seeds and unregisters passive delivery; a destroyed activity cannot
     // retain its global provider callback. Identity check preserves a newer activity's registration.
     override fun onStop() { routeMotion.finish(); userPositionCache.stop(); super.onStop(); DiagLog.spill() } // spill: unsent log lines -> outbox
     override fun onDestroy() {
+        nativeRequestGeneration++
         routeMotion.clear()
         // [C4/B03] Invalidate replies before tearing down the UI, including already queued worker results.
         weatherDisposed = true
@@ -1400,7 +1281,17 @@ class MainActivity : ComponentActivity() {
     // NativeMapHost has no SDK memory-forwarding hook; renderer owns its internal resources.
     override fun onTrimMemory(level: Int) { super.onTrimMemory(level) }
     override fun onConfigurationChanged(newConfig: Configuration) { super.onConfigurationChanged(newConfig); MapsAppearance.configurationChanged(newConfig); applyAppearance() }
-    override fun onSaveInstanceState(outState: Bundle) { super.onSaveInstanceState(outState); googleMap?.saveCamera(outState) }
+    override fun onSaveInstanceState(outState: Bundle) {
+        pendingNavigation?.let { outState.putBundle("native.pending", saveNativeRequest(it)) }
+        outState.putBoolean("native.permission", navPermissionPending)
+        nativeDestination?.let { place ->
+            val request = NavigationRequest.forGo(place.id.takeUnless(::isMarkedId), place.name, place.lat to place.lon,
+                TravelMode.Drive, null, emptyList(), emptyList(), emptyList(), emptyList())
+            outState.putBundle("native.active", saveNativeRequest(request))
+        }
+        super.onSaveInstanceState(outState)
+        googleMap?.saveCamera(outState)
+    }
 }
 
 /** Map style that hides every label (Map Modes "Labels" off, non-satellite modes). */

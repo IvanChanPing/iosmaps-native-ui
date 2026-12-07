@@ -297,6 +297,11 @@ object PlaceSearch {
     /** Blocking (worker thread): phone, website, open-now, rating, photo names for one place. */
     fun fetchDetails(id: String): JSONObject? = get("places/$id", DETAIL_FIELDS)
 
+    /** Native GO needs exact coordinates for an ID-only final stop. Worker-only; reuses the same
+     * transport, field mask and parser as openPlaceId, without changing search/card state.
+     * Invocation: MainActivity's generation-guarded destination resolution. */
+    internal fun resolveNavigationPlace(id: String): PlaceResult? = parsePlace(get("places/$id", FIELDS))
+
     /** Blocking (worker thread): Google data for the place-card sections when the iOS lookup finds no match
      *  (user 2026-12-03 "fall back to Google"). Separate mask so the normal details call stays cheap.
      *  Contract read from a live Places API (New) sample 2026-12-03: editorialSummary.text, regularOpeningHours.
