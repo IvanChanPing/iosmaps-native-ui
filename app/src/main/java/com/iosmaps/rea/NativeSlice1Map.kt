@@ -11,7 +11,7 @@ import com.iosmaps.renderer.demo.NativeMarkerLayer
 /** Temporary slice boundary. Camera, browse markers and Directions previews are native; later Google rendering is never constructed.
  * UI thread only. No opaque Google CameraUpdate is inspected or sent to the renderer. */
 internal class NativeSlice1Map(val host: NativeMapHost) {
-    // TODO(slice 2/4): POI/location and modes/snapshots stay guarded; browse pins, routes and live navigation are native.
+    // TODO(slice 2/4): POI identities and snapshots stay guarded; modes use the native host below.
     val deferredGoogleMap: GoogleMap? = null
     val cameraPosition: CameraPosition get() = host.camera.let { CameraPosition(LatLng(it.lat, it.lng), it.zoom, it.tilt, it.bearing) }
     val minZoomLevel: Float get() = host.minZoomLevel()
@@ -83,6 +83,34 @@ internal class NativeSlice1Map(val host: NativeMapHost) {
     fun animateCamera(update: Slice1CameraUpdate) = apply(update, -1, null)
     fun animateCamera(update: Slice1CameraUpdate, callback: GoogleMap.CancelableCallback) = apply(update, -1, callback)
     fun animateCamera(update: Slice1CameraUpdate, durationMs: Int, callback: GoogleMap.CancelableCallback?) = apply(update, durationMs, callback)
+    /** Slice 4: same four modes as MapActivity -> NativeMapView.setMode, through the existing host API.
+     * Real changes cancel layout-deferred and active browse camera requests; identical mode requests
+     * preserve camera tilt/animation. Guidance owns its mode until End. UI thread only.
+     * Check with the Map Modes tiles; renderer mode/pitch transitions remain the existing implementation. */
+    val mapMode: Int get() = host.mapMode()
+    fun setMapMode(mode: Int) {
+        if (closed || host.isNavigating() || host.mapMode() == mode) return
+        if (mode !in NativeMapHost.MODE_MAP..NativeMapHost.MODE_SATELLITE) {
+            DiagLog.post("native map mode rejected invalid=$mode"); return
+        }
+        val g = begin()
+        if (closed || g != generation || host.isNavigating()) return
+        host.setMapMode(mode)
+    }
+
+    /** Slice 4 unsupported requests: keep renderer defaults and report through the app's existing
+     * auto-uploading DiagLog. No enabled-state fiction, Google fallback, palette substitution or new loader.
+     * Check Traffic/Labels and Profile appearance logs; these methods never change pixels or camera. */
+    fun requestTraffic(enabled: Boolean) {
+        if (!closed) DiagLog.post("native traffic requested=$enabled applied=false unsupported=no-native-traffic-layer")
+    }
+    fun requestLabels(visible: Boolean) {
+        if (!closed) DiagLog.post("native labels requested=$visible applied=unchanged unsupported=no-label-switch-or-hybrid")
+    }
+    fun requestMapNight(night: Boolean) {
+        if (!closed) DiagLog.post("native map night requested=$night applied=unchanged unsupported=no-day-night-map-style")
+    }
+
     fun setPadding(l: Int, t: Int, r: Int, b: Int) = host.setMapPadding(l, t, r, b)
     fun setOnMapLongClickListener(listener: (LatLng) -> Unit) = host.setLongPressListener { lat, lng -> listener(LatLng(lat, lng)) }
 

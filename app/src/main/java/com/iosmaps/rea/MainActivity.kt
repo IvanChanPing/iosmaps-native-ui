@@ -39,7 +39,6 @@ import com.iosmaps.renderer.demo.NativeRoutes
 import com.iosmaps.renderer.demo.NativeMarkerLayer.Marker as NativeMarker
 import com.iosmaps.renderer.demo.NativeMarkerLayer.Polyline
 import com.google.android.gms.maps.GoogleMap
-import com.google.android.gms.maps.model.MapStyleOptions
 import androidx.activity.ComponentActivity
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.compose.setContent
@@ -61,7 +60,8 @@ import androidx.compose.ui.viewinterop.AndroidView
  * Slice 2b: result/marked/favourite/Home/Work pins and the browse My Location dot use native markers.
  * Built-in POI taps log unresolved selection until rendered-hit and place-identity APIs exist.
  * Slice 3b: Directions casing/stroke pairs and route-time label markers use the native host.
- * TODO(slice 4): map modes/styles/traffic/colour scheme and glass snapshots.
+ * Slice 4: native Map/Satellite controls; unsupported traffic/labels/colour scheme requests log explicitly.
+ * TODO(slice 4): glass snapshots; native traffic/label/hybrid/day-night rendering is unavailable.
  * Slice 5b: GO and restored live trips attach native guidance on this host; app-owned safety,
  * permissions, browse visibility and destination cards surround the native session.
  *
@@ -234,7 +234,7 @@ class MainActivity : ComponentActivity() {
                 if (PlaceSearch.selectedId == null) PlaceSearch.userProvider()?.let { (lat, lon) -> LookAroundState.prefetch(lat, lon) }
             }
         })
-        // TODO(slice 2/4): native POI identities and modes/snapshots stay deferred.
+        // TODO(slice 2/4): native POI identities and snapshots stay deferred; mode controls use the host.
         // Do not fake Google's map-loaded callback from construction, layout, camera idle or tile arrival.
         GlassBackdrop.onImage = { trackGlass(map, mv) }
         wireMapChrome(map)
@@ -271,7 +271,7 @@ class MainActivity : ComponentActivity() {
             Box(Modifier.fillMaxSize()) {
             // Native guidance owns chrome safe areas; the map and geographic overlay remain full-bleed.
             AndroidView(factory = { host }, modifier = Modifier.fillMaxSize().dbgMeasure("mapView").dbgDraw("mapView"))
-            // TODO(slice 4): native renderer owns Flyover; the old Google overlay and cache-clear path are removed.
+            // NativeMapView owns mode rendering; there is no second Google map or Flyover overlay.
             run { // MainScreen stays composed + measured during a trip, only UNPLACED (not drawn, not touchable): End no longer rebuilds it (trace 2026-12-01: 172 ms frame)
             val dbgBorn = remember { System.nanoTime() } // DBG/frame
             val dbgOnce = remember { booleanArrayOf(false) } // DBG/frame
@@ -342,38 +342,37 @@ class MainActivity : ComponentActivity() {
         DiagLog.post("mainScreen set")
     }
 
-    /** Map Modes → Google map stand-in: Satellite = hybrid imagery, Driving = traffic layer, others = normal. */
+    /** Map Modes tiles: Explore/Driving/Transit share native Map; Satellite selects pure imagery.
+     * Existing callbacks keep their selection/checked state. Traffic, Labels/hybrid and Transit emphasis
+     * have no native control: report those requests without claiming a rendered layer.
+     * Real base-mode changes cancel the app flight and adapter camera requests; guidance owns its own mode.
+     * Check all tiles/switches and their DiagLog request/applied fields in the real UI. */
     private fun applyMapMode() {
-        val map = googleMap?.deferredGoogleMap ?: run { applyAppearance(); return } // TODO(slice 4): native modes/styles/traffic.
-        // Labels switch: Satellite → hybrid (labels) or plain satellite; other modes hide labels with a map style.
-        map.mapType = when { mapMode != MapMode.Satellite -> GoogleMap.MAP_TYPE_NORMAL
-            labelsOn -> GoogleMap.MAP_TYPE_HYBRID; else -> GoogleMap.MAP_TYPE_SATELLITE }
-        // Map style = labels-off rule only. Buildings are NOT styled: landscape.man_made is "buildings and other
-        // structures" (Android style reference), so hiding/recolouring it also erased crosswalks, sidewalks and urban
-        // ground (user 2026-11-30). 2D/3D uses the documented setBuildingsEnabled ("turns the 3D buildings layer on or off").
-        // Transit (user 2026-12-04 "Public Transport does nothing"): it used to fall through to the plain Explore map.
-        // Maps SDK has no transit-layer switch on Android, so a JSON style emphasises transit: grey roads, no businesses,
-        // transit lines/stations forced visible and heavier. Per-line agency colours are not styleable here.
-        val rules = buildList {
-            if (mapMode == MapMode.Transit) add(TRANSIT_RULES)
-            if (!labelsOn && mapMode != MapMode.Satellite) add(NO_LABELS_RULE)
+        val map = googleMap ?: return
+        if (navigating || map.host.isNavigating()) return
+        val before = map.mapMode
+        val requested = if (mapMode == MapMode.Satellite) NativeMapHost.MODE_SATELLITE else NativeMapHost.MODE_MAP
+        if (before != requested) cancelPlaceFlight("map mode")
+        map.setMapMode(requested)
+        if (map.mapMode != before) {
+            MapChromeState.buildings = false // Native Map/Satellite entry resets pitch to flat.
+            publishCamera(map)
         }
-        val styled = map.setMapStyle(if (rules.isEmpty()) null else MapStyleOptions(rules.joinToString(",", "[", "]")))
-        map.isTrafficEnabled = trafficOn
+        map.requestTraffic(trafficOn)
+        map.requestLabels(labelsOn)
+        if (mapMode == MapMode.Transit) DiagLog.post("native transit emphasis requested=true applied=false unsupported=no-transit-style-switch")
         applyAppearance()
-        DiagLog.post("applyMapMode ${mapMode.name} type=${map.mapType} traffic=${map.isTrafficEnabled} labels=$labelsOn buildings=${MapChromeState.buildings} styleOk=$styled")
+        DiagLog.post("applyMapMode ${mapMode.name} requested=$requested native=${map.mapMode} trafficRequested=$trafficOn labelsRequested=$labelsOn")
     }
 
-    /** Profile appearance continues to style Compose and the guarded slice-4 browse map.
-     * Native guidance owns its own system-configuration palette; no force-night API is exposed. */
+    /** Profile Night/Day/Auto still styles Compose. The native map has no day/night style setter;
+     * report the resolved request through the existing logger and retain its current palette.
+     * Native guidance keeps its own system-configuration appearance; no forced-nav palette change.
+     * Check profile choices and system-night changes; no map-colour parity is claimed. */
     private fun applyAppearance() {
-        val mode = MapsAppearance.mode
         MapsAppearance.navigationNight = null
-        if (!navigating) googleMap?.deferredGoogleMap?.setMapColorScheme(when (mode) {
-            AppearanceMode.Night -> com.google.android.gms.maps.model.MapColorScheme.DARK
-            AppearanceMode.Day -> com.google.android.gms.maps.model.MapColorScheme.LIGHT
-            AppearanceMode.Auto -> com.google.android.gms.maps.model.MapColorScheme.FOLLOW_SYSTEM
-        })
+        val map = googleMap ?: return
+        if (!navigating && !map.host.isNavigating()) map.requestMapNight(MapsAppearance.night)
     }
 
     /**
@@ -1382,10 +1381,3 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-/** Map style that hides every label (Map Modes "Labels" off, non-satellite modes). */
-private const val TRANSIT_RULES = """{"featureType":"road","elementType":"geometry","stylers":[{"saturation":-100},{"lightness":25}]},""" +
-    """{"featureType":"road","elementType":"labels.icon","stylers":[{"visibility":"off"}]},""" +
-    """{"featureType":"poi.business","stylers":[{"visibility":"off"}]},""" +
-    """{"featureType":"transit.line","elementType":"geometry","stylers":[{"visibility":"on"},{"weight":2.5}]},""" +
-    """{"featureType":"transit.station","stylers":[{"visibility":"on"}]}"""
-private const val NO_LABELS_RULE = """{"elementType":"labels","stylers":[{"visibility":"off"}]}"""
