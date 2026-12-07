@@ -10,6 +10,26 @@
   (b) build the repo starting from iosmaps-rea (the UI app) and swap its map host to the native renderer;
   (c) model the layer's behaviour on REA findings of iOS Maps/VectorKit (use the running retained REA sessions, never one-shot), NOT on Google Map API semantics.
   ORDER: 1 copy iosmaps-rea app -> 2 add renderer-core (green commit) -> 3 remove Nav SDK + wire native nav -> 4 map layer from REA (last) -> 5 build, secret scan, push.
+- 2026-12-07 ~14:20 USER CHOICE: map layer is built NOW with the swap (not last), REA-based, one feature group per
+  GitHub commit, app buildable after each. CI 47828671316 (0d48d0a) green, srcDir warning gone.
+  LAYER DESIGN (from reading NativeMapView.java in full, 932 lines, 9c90543):
+  * Native camera = centerX/centerY in z12 tile units (0..4096, Web Mercator), zoom (unit = 512*zoom px per tile unit),
+    pitch rad (0..60deg), bearing rad. VERIFIED helpers: worldX/worldY/latOf/lngOf (static), screenToLatLng,
+    latLngToScreen (NavProjection), metersPerPixel, setNavCamera(lat,lng,zoom,bearing,pitch,yFrac) [instant, stops motion],
+    zoomValue(), bearingRad(), pitch(), centerLat/Lng(), setMode(MODE_MAP/3D/FLYOVER/SATELLITE), listeners: setTapListener,
+    setLongPressListener, setUserTouchListener, setCameraListener (fires every publishFrame), setNavDrawList.
+    MOST ARE PACKAGE-PRIVATE -> layer lives in package com.iosmaps.renderer.demo inside :map's own map/src/main/java
+    (renderer-core stays byte-identical).
+  * Zoom mapping: Google level Z <-> native zoom = density * 2^(Z-13) (native world 2^21*zoom px; Google 256*2^Z*density px;
+    matches code comment z21 = 256*density).
+  * MainActivity Google-map surface (grep 14:15): ~100 call sites / ~40 fns: camera (cameraPosition, moveCamera,
+    animateCamera newLatLngZoom/newLatLngBounds/newCameraPosition + CancelableCallback, followMyLocation, minZoomLevel),
+    projection (toScreenLocation, visibleRegion), markers (favourites, home/work, result pins, route labels), polylines
+    (routes, clickable, zIndex, tag), padding, snapshot (glass), mapType/style/traffic/buildings/colorScheme, listeners
+    (move-started+reason, move, idle, marker/poi/polyline click, long click, map loaded), NavigationView + Navigator.
+  * SLICES (riskiest first): 1 camera+projection+padding+listeners; 2 pins/markers; 3 route polylines+labels;
+    4 modes (map/3D/flyover/satellite) + chrome; 5 nav = IosNavView/NavSession; 6 delete Google deps + rea flyover files.
+    Each slice: REA lookup for iOS behaviour (running sessions: Maps UI 41912 rea-maps-ui, VectorKit 12063, nav voice 17034).
 - 2026-12-07 ~14:05 CI run 47827165374 (22b8cfa) GREEN: :map:assembleDebug + :app:assembleRelease, artifact
   iosmaps-native-ui-apk 40,255,551 B. Renderer .kt compiled (warning cites AppleFlyoverSource.kt:671 -> kotlin set works).
   Session-1 uncommitted code compiled too. Follow-up: srcDir() deprecated -> `directories +=` (AGP's own warning).
