@@ -40,14 +40,9 @@ import androidx.core.content.ContextCompat
 import com.iosmaps.rea.Slice1CameraUpdates as CameraUpdateFactory
 import com.iosmaps.renderer.demo.NativeMapHost
 import com.iosmaps.renderer.demo.NativeMarkerLayer.Marker as NativeMarker
+import com.iosmaps.renderer.demo.NativeMarkerLayer.Polyline
 import com.google.android.gms.maps.GoogleMap
 import com.google.android.gms.maps.model.MapStyleOptions
-import com.google.android.gms.maps.model.Marker
-import com.google.android.gms.maps.model.MarkerOptions
-import com.google.android.gms.maps.model.BitmapDescriptor
-import com.google.android.gms.maps.model.BitmapDescriptorFactory
-import com.google.android.gms.maps.model.Polyline
-import com.google.android.gms.maps.model.PolylineOptions
 import androidx.activity.ComponentActivity
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.compose.setContent
@@ -68,7 +63,7 @@ import androidx.compose.ui.viewinterop.AndroidView
  * Slice 1b: the full-bleed browse surface is one NativeMapHost. NativeSlice1Map delegates camera,
  * projection, padding, listeners and location centering to it; Compose retains the existing chrome.
  * Slice 2b: result/marked/favourite/Home/Work pins use native markers. TODO(slice 2): POI clicks and location artwork.
- * TODO(slice 3): route lines and time labels.
+ * Slice 3b: Directions casing/stroke pairs and route-time label markers use the native host.
  * TODO(slice 4): map modes/styles/traffic/colour scheme and glass snapshots.
  * TODO(slice 5): native turn-by-turn UI/session. SDK implementations remain behind explicit guards;
  * GO reports that deferral and does not create Google navigation or hide the browse screen.
@@ -136,13 +131,13 @@ class MainActivity : ComponentActivity() {
     private var returningFromLocationSettings = false
     private var resultPinMotion: ResultPinMotion? = null // owns result-pin entrance, retention and fade-out
     private var markedPinsChanged: (() -> Unit)? = null // identity-protected callback, released with this map host
-    // [C5/B12] Each immutable route owns its retained white casing, clickable stroke and converted points.
-    private data class RouteLabelIcon(val image: BitmapDescriptor, val width: Int, val height: Int)
+    // [C5/B12] Each route owns its retained native casing, clickable stroke and local geometry points.
+    private data class RouteLabelIcon(val image: Bitmap, val width: Int, val height: Int)
     private data class RouteLabelTag(val route: RouteOption)
     // Perf (Codex list #1, 2026-12-01): label bitmaps are made on first placement (after the reveal), not in the
     // drawRoutes frame, and reused across route sets via routeLabelCache.
     private inner class RouteVisual(var route: RouteOption, val points: List<LatLng>, val casing: Polyline, val stroke: Polyline,
-        val labelText: String, var label: Marker? = null, var labelSelected: Boolean? = null) {
+        val labelText: String, var label: NativeMarker? = null, var labelSelected: Boolean? = null) {
         val normalLabel by lazy { routeLabelIcon(labelText, false) }
         val selectedLabel by lazy { routeLabelIcon(labelText, true) }
     }
@@ -253,12 +248,13 @@ class MainActivity : ComponentActivity() {
                 if (PlaceSearch.selectedId == null) PlaceSearch.userProvider()?.let { (lat, lon) -> LookAroundState.prefetch(lat, lon) }
             }
         })
-        // TODO(slice 2/3/4/5): POI/location artwork, route lines/labels, modes/snapshots and nav readiness stay deferred.
+        // TODO(slice 2/4/5): POI/location artwork, modes/snapshots and nav readiness stay deferred.
         // Do not fake Google's map-loaded callback from construction, layout, camera idle or tile arrival.
         GlassBackdrop.onImage = { trackGlass(map, mv) }
         wireMapChrome(map)
         wirePlaceSearch(map)
         Directions.onRoutesChanged = { drawRoutes(map) }
+        map.setOnPolylineClickListener { pl -> (pl.tag as? Int)?.let { Directions.select(it) } }
         val areaOwner = PlaceSearch.areaProvider; val biasOwner = PlaceSearch.biasProvider
         val resultsOwner = PlaceSearch.onResultsShown; val selectedOwner = PlaceSearch.onPlaceSelected
         val clearedOwner = PlaceSearch.onCleared; val deselectedOwner = PlaceSearch.onPlaceDeselected
@@ -406,8 +402,6 @@ class MainActivity : ComponentActivity() {
                 override fun onCameraStoppedFollowingLocation() { navLayout?.setRecenterVisible(navigating) }
             })
             map.uiSettings.isMyLocationButtonEnabled = false
-            // TODO(slice 3): route-line hit selection awaits a native preview-line owner.
-            map.setOnPolylineClickListener { pl -> (pl.tag as? Int)?.let { Directions.select(it) } }
             // TODO(slice 4/5): preserve rendered-ready semantics; never substitute camera idle.
             map.setOnMapLoadedCallback {
                 DiagLog.post("google mapLoaded (tiles rendered)")
@@ -701,7 +695,7 @@ class MainActivity : ComponentActivity() {
             flyCameraTo(map, LatLng(p.lat, p.lon), 16f, "select")
             if (locationState != LocationState.Off) locationState = LocationState.Off
         }
-        map.setOnMarkerClickListener { marker -> // Native host dispatch; route-label creation stays guarded for slice 3.
+        map.setOnMarkerClickListener { marker -> // Native host dispatch for route labels and browse pins.
             val routeTag = marker.tag as? RouteLabelTag
             if (routeTag != null) {
                 val index = Directions.routes.indexOfFirst { it === routeTag.route }
@@ -741,7 +735,8 @@ class MainActivity : ComponentActivity() {
      * Visual: retained thin blue stroke/casing reveals along the path after camera fit, then labels fade in.
      * RouteLineMotion owns timing/callback invalidation; car sheet, GO and SDK guidance remain unchanged.
      * Each route also owns cached selected/normal time-label icons and one marker; replacement/close removes all.
-     * Verification: SDK setter/projection contracts and syntax review; real selection/close/camera tests pending.
+     * Native handles preserve the retained pair/label lifetime; host setters and nullable projection are source-reviewed.
+     * Verification: source/API review; real native selection/close/camera acceptance follows implementation.
      */
     private fun drawRoutes(map: NativeSlice1Map, viewportChanged: Boolean = false) {
         val d = resources.displayMetrics.density
@@ -760,10 +755,7 @@ class MainActivity : ComponentActivity() {
         val rs = if (Directions.place == null) emptyList() else Directions.routes.toList()
         val replaced = routesHidden || rs.size != cameraRoutes.size || rs.indices.any { rs[it] !== cameraRoutes[it] }
         cameraRoutes = rs
-        val renderingMap = map.deferredGoogleMap // TODO(slice 3): retained SDK drawing is disabled.
-        if (replaced) routeFitPending = rs.isNotEmpty()
-        if (renderingMap == null) routesHidden = false // TODO(slice 3): camera identity survives stale-route hiding without visual handles.
-        if (renderingMap != null && replaced) {
+        if (replaced) {
             routeMotion.clear() // invalidate old camera/animator callbacks before removing native objects
             routeFitPending = rs.isNotEmpty()
             val unused = routeLines.toMutableList()
@@ -784,8 +776,14 @@ class MainActivity : ComponentActivity() {
                     return@forEachIndexed
                 }
                 val points = r.geometry.points
-                val casing = renderingMap.addPolyline(PolylineOptions().addAll(points.map { it.toGoogle() }).width(LiveTune.routeCasingDp * d).color(0xFF004DE9.toInt()).zIndex(2f).visible(false).startCap(com.google.android.gms.maps.model.RoundCap()).endCap(com.google.android.gms.maps.model.RoundCap()).jointType(com.google.android.gms.maps.model.JointType.ROUND))
-                val stroke = renderingMap.addPolyline(PolylineOptions().addAll(points.map { it.toGoogle() }).width(LiveTune.routeStrokeDp * d).color(0xFF9CC9F5.toInt()).clickable(true).zIndex(1f).startCap(com.google.android.gms.maps.model.RoundCap()).endCap(com.google.android.gms.maps.model.RoundCap()).jointType(com.google.android.gms.maps.model.JointType.ROUND)).also { it.tag = i }
+                val casing = map.addPolyline(points).apply {
+                    width = LiveTune.routeCasingDp * d; color = 0xFF004DE9.toInt(); zIndex = 2f
+                    isVisible = false; isClickable = false
+                }
+                val stroke = map.addPolyline(points).apply {
+                    width = LiveTune.routeStrokeDp * d; color = 0xFF9CC9F5.toInt(); zIndex = 1f
+                    isVisible = true; isClickable = true; tag = i
+                }
                 routeLines += RouteVisual(r, points, casing, stroke, text)
             }
             unused.forEach { it.casing.remove(); it.stroke.remove(); it.label?.remove() }
@@ -817,7 +815,7 @@ class MainActivity : ComponentActivity() {
         routeLines.getOrNull(styledRoute)?.let {
             it.casing.isVisible = false; it.stroke.color = 0xFF9CC9F5.toInt(); it.stroke.zIndex = 1f
         }
-        routeLines.getOrNull(selected)?.let { visual -> // TODO(slice 3): native stroke/casing styling.
+        routeLines.getOrNull(selected)?.let { visual ->
             visual.casing.isVisible = true; visual.stroke.color = 0xFF00A1FE.toInt(); visual.stroke.zIndex = 3f
             routeMotion.refreshColors()
         }
@@ -851,9 +849,9 @@ class MainActivity : ComponentActivity() {
     }
 
     /** Purpose/Visual: compact native route-time pill, blue/white selected or white/blue alternative.
-     * Invocation: route-set creation only; icons are reused across camera movement and route selection.
-     * Contract: text is the existing durationText value; bitmap dimensions match label collision bounds.
-     * Verification: source/syntax review; actual SDK bitmap density/rendering and UI acceptance pending. */
+     * Invocation: first placement lazily creates each selected/normal icon; later placement reuses the cache.
+     * Contract: immutable software pixels, never recycled while retained; existing durationText and collision dimensions.
+     * Verification: source/API review; native rendering and UI acceptance follow implementation. */
     private fun routeLabelIcon(text: String, selected: Boolean): RouteLabelIcon {
         routeLabelCache["$text|$selected"]?.let { return it }
         val d = resources.displayMetrics.density
@@ -873,7 +871,7 @@ class MainActivity : ComponentActivity() {
         canvas.drawRoundRect(d / 2, d / 2, width - d / 2, height - d / 2, 12 * d, 12 * d, paint)
         paint.style = Paint.Style.FILL; paint.color = if (selected) 0xFFFFFFFF.toInt() else blue
         canvas.drawText(text, 12 * d, 8 * d - metrics.ascent, paint)
-        return RouteLabelIcon(BitmapDescriptorFactory.fromBitmap(bitmap), width, height)
+        return RouteLabelIcon(checkNotNull(bitmap.copy(Bitmap.Config.ARGB_8888, false)), width, height)
             .also { if (routeLabelCache.size > 64) routeLabelCache.clear(); routeLabelCache["$text|$selected"] = it }
     }
 
@@ -902,7 +900,7 @@ class MainActivity : ComponentActivity() {
         val gap = 6 * resources.displayMetrics.density
         val occupied = mutableListOf<Rect>()
         val projection = map.projection
-        val onScreen = projection.visibleRegion.latLngBounds // nullable before layout; TODO(slice 3): labels guarded below.
+        val onScreen = projection.visibleRegion.latLngBounds // Nullable before layout; each point projection is also checked below.
         val order = routeLines.indices.sortedBy { if (it == Directions.selected) 0 else 1 }
         for (index in order) {
             val visual = routeLines[index]
@@ -925,11 +923,11 @@ class MainActivity : ComponentActivity() {
             }
             if (anchor == null || bounds == null) { visual.label?.isVisible = false; continue }
             occupied.add(bounds)
-            val marker = visual.label ?: map.deferredGoogleMap?.addMarker(MarkerOptions().position(anchor.toGoogle()).anchor(0.5f, 0.5f)
-                .icon(icon.image).title("${durationText(visual.route.seconds)} route"))?.also {
-                    it.tag = RouteLabelTag(visual.route); visual.label = it
-                } ?: continue
-            marker.position = anchor.toGoogle(); marker.isVisible = true; marker.alpha = routeMotion.labelAlpha; marker.zIndex = if (selected) 11f else 10f
+            val marker = visual.label ?: map.addMarker(anchor, icon.image).also {
+                it.setAnchor(0.5f, 0.5f); it.title = "${durationText(visual.route.seconds)} route"
+                it.tag = RouteLabelTag(visual.route); visual.label = it
+            }
+            marker.setPosition(anchor.latitude, anchor.longitude); marker.isVisible = true; marker.alpha = routeMotion.labelAlpha; marker.zIndex = if (selected) 11f else 10f
             if (visual.labelSelected != selected) { marker.setIcon(icon.image); visual.labelSelected = selected }
         }
     }

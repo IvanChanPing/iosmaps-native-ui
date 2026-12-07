@@ -3,7 +3,7 @@ package com.iosmaps.rea
 import android.animation.ValueAnimator
 import android.location.Location
 import android.view.animation.LinearInterpolator
-import com.google.android.gms.maps.model.Polyline
+import com.iosmaps.renderer.demo.NativeMarkerLayer.Polyline
 
 /** Purpose/Invocation: Routes worker prepares immutable reveal geometry before publishing RouteOption.
  * Contract: value-only LatLng conversion and geodesic distance; native polylines remain main-thread Track owners.
@@ -27,12 +27,13 @@ internal class RouteGeometry(coordinates: List<Pair<Double, Double>>) {
 
 /** Purpose: restore the first project's origin-to-destination blue route reveal by trimming each polyline to its drawn prefix each frame (was StyleSpan; see applyProgress).
  * Invocation: MainActivity prepares newly returned routes, starts after camera fit, and clears before removal.
- * Contract: UI thread only; full geometry stays uploaded. The drawn end advances by cumulative distance (interpolated point),
+ * Contract: UI thread only; RouteGeometry retains the full path and native handles copy each revealed prefix.
+ * The drawn end advances by cumulative distance (interpolated point),
  * not vertex count. Selection refreshes colors without replaying or refitting. Each prepared set has a token;
  * stale camera callbacks cannot start the next set. Pause finishes, destroy clears, no recurring idle loop.
  * Visual: thin round blue stroke draws over its casing, then ETA labels fade in; no sheet/car UI changes.
  * Reference: applemaps-ui-extract RouteLayer REVEAL_MS=650, label fade=300; these are repository values,
- * not a claim about exact native iOS timing. Verification: SDK 8.1 span signatures and syntax; UI pending. */
+ * not a claim about exact native iOS timing. Verification: native handle/source review; rendered acceptance follows implementation. */
 internal class RouteLineMotion(private val labelsChanged: (Float) -> Unit) {
     class Track(geometry: RouteGeometry, val casing: Polyline, val stroke: Polyline) {
         val points = geometry.points
@@ -140,14 +141,14 @@ internal class RouteLineMotion(private val labelsChanged: (Float) -> Unit) {
                 }
             }
             // Codex list #2: a hidden casing (alternative routes) is not re-sent every frame; the final full set still is.
-            val sdkPoints = visible.map { it.toGoogle() } // TODO(slice 3): remove with Google Track handles.
-            if (progress >= 1f || track.casing.isVisible) track.casing.points = sdkPoints
-            track.stroke.points = sdkPoints
+            val nativePoints = visible.map { doubleArrayOf(it.latitude, it.longitude) }
+            if (progress >= 1f || track.casing.isVisible) track.casing.setPoints(nativePoints)
+            track.stroke.setPoints(nativePoints)
         }
     }
 }
 
-/** Purpose: map a normalized path distance to Google's fractional segment count.
+/** Purpose: map a normalized path distance to a fractional route segment index.
  * Invocation: one binary search per retained route per reveal frame. Contract: cumulative nonnegative
  * distances; repeated vertices and zero-length routes are safe, endpoints exact, no coordinate rewriting.
  * Verification: mathematical boundary cases inspected; native span rendering pending. */

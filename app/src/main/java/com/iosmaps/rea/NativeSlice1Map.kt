@@ -8,10 +8,10 @@ import com.google.android.gms.maps.GoogleMap
 import com.iosmaps.renderer.demo.NativeMapHost
 import com.iosmaps.renderer.demo.NativeMarkerLayer
 
-/** Temporary slice boundary. Camera and browse-marker operations are native; later Google rendering is never constructed.
+/** Temporary slice boundary. Camera, browse markers and Directions previews are native; later Google rendering is never constructed.
  * UI thread only. No opaque Google CameraUpdate is inspected or sent to the renderer. */
 internal class NativeSlice1Map(val host: NativeMapHost) {
-    // TODO(slice 2/3/4/5): POI/location, routes, modes/snapshots and navigation stay guarded; browse pins are native.
+    // TODO(slice 2/4/5): POI/location, modes/snapshots and navigation stay guarded; browse pins and routes are native.
     val deferredGoogleMap: GoogleMap? = null
     val cameraPosition: CameraPosition get() = host.camera.let { CameraPosition(LatLng(it.lat, it.lng), it.zoom, it.tilt, it.bearing) }
     val minZoomLevel: Float get() = host.minZoomLevel()
@@ -91,6 +91,11 @@ internal class NativeSlice1Map(val host: NativeMapHost) {
     fun addMarker(position: LatLng, icon: Bitmap): NativeMarkerLayer.Marker = host.addMarker(position.latitude, position.longitude, icon)
     fun setOnMarkerClickListener(listener: (NativeMarkerLayer.Marker) -> Boolean) = host.setMarkerClickListener { marker -> listener(marker) }
 
+    /** Slice 3b: Directions preview lines share the host's UI-thread overlay and use {lat, lng} pairs.
+     * RouteLineMotion owns reveal prefixes; native polylines supply round caps/joins and draw below markers. */
+    fun addPolyline(points: List<LatLng>): NativeMarkerLayer.Polyline = host.addPolyline(points.map { doubleArrayOf(it.latitude, it.longitude) })
+    fun setOnPolylineClickListener(listener: (NativeMarkerLayer.Polyline) -> Unit) = host.setPolylineClickListener { line -> listener(line) }
+
     data class VisibleRegion(val latLngBounds: LatLngBounds?)
     inner class Projection {
         fun toScreenLocation(p: LatLng): PointF? = host.toScreen(p.latitude, p.longitude)?.let { PointF(it[0], it[1]) }
@@ -120,7 +125,7 @@ internal class NativeSlice1Map(val host: NativeMapHost) {
     fun close() {
         closed = true; begin()
         host.setCameraListener(null); host.setLongPressListener(null); host.setTapListener(null)
-        host.setMarkerClickListener(null)
+        host.setMarkerClickListener(null); host.setPolylineClickListener(null)
         host.setUserTouchListener(null); onUserTouch = {}
         host.release()
     }

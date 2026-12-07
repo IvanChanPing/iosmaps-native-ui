@@ -37,6 +37,13 @@
   (Google semantics); host.addPolyline + setPolylineClickListener; tap order = marker, then clickable polyline (half width
   + touch slop, topmost), then map tap. Slice 3b (app): Codex plan /tmp/inu-codex4/plan.md -> RouteLineMotion Track +
   drawRoutes + selection + polyline click + route time labels on native markers.
+  3a committed 6451a7a, CI run 47857006493 = SUCCESS (compile only).
+- 2026-12-07 ~16:00 SLICE 3b APPLIED (Codex plan /tmp/inu-codex4/plan.md, 28 edits, dry run + write OK, full diff reviewed):
+  RouteVisual/RouteLineMotion.Track use NativeMarkerLayer.Polyline (setPoints {lat,lng} per reveal frame); drawRoutes
+  creates casing (hidden, z2, #004DE9) + stroke (clickable, z1, #9CC9F5, tag=index) on the host; polyline click via
+  NativeSlice1Map.setOnPolylineClickListener (moved out of the dead Google map setup into onCreate); route time labels are
+  native markers with immutable Bitmap icons; LatLng.toGoogle deleted; every TODO(slice 3) resolved. Remaining guards:
+  slice 2 POI taps + browse location dot, slice 4 modes/styles/glass, slice 5 nav. NEXT: CI for the 3b commit; then slice 4.
   NEXT: then slice 2 (pins via
   NavGlLayer markers).
 - 2026-12-07 ~15:45 CI 47837617424 (7dbc572) GREEN: NativeMapHost compiles in :map.
