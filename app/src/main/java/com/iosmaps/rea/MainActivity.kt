@@ -35,6 +35,7 @@ import kotlin.math.roundToInt
 import androidx.core.content.ContextCompat
 import com.iosmaps.rea.Slice1CameraUpdates as CameraUpdateFactory
 import com.iosmaps.renderer.demo.NativeMapHost
+import com.iosmaps.renderer.demo.NativeRoutes
 import com.iosmaps.renderer.demo.NativeMarkerLayer.Marker as NativeMarker
 import com.iosmaps.renderer.demo.NativeMarkerLayer.Polyline
 import com.google.android.gms.maps.GoogleMap
@@ -1007,9 +1008,9 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    /** GO retains one value request while resolving an ID, acknowledging safety or asking location.
-     * No Google token is applied to native routing. Unsupported mode/stops fail visibly before permissions.
-     * Native route errors stay in IosNavView; this Activity never infers trip death from missing data. */
+    /** GO retains the previewed native Drive selection while acknowledging safety or asking location.
+     * Every delayed start rechecks the same route identity/generation gate; no destination-only fallback.
+     * Unsupported mode/stops fail visibly; existing native trip phases remain owned by IosNavView. */
     private fun startNavigation(request: NavigationRequest) {
         if (isFinishing || isDestroyed || navigating || pendingNavigation != null || mapView?.isNavigating() == true) return
         if (request.mode != TravelMode.Drive) {
@@ -1020,9 +1021,22 @@ class MainActivity : ComponentActivity() {
             Toast.makeText(this, "Native navigation does not yet support multiple destination stops.", Toast.LENGTH_LONG).show()
             return
         }
+        if (nativeRoutesForStart(request) == null) return
         pendingNavigation = request
         savedNavigation = null
         resolveNativeDestination(request)
+    }
+
+    /** All Drive starts use Directions' authoritative identity/generation check. Missing data refuses
+     * this pending launch only; it never ends an existing native session or chooses a replacement route.
+     * User action: keep Directions and choose a shown route again; no automatic refetch or start. */
+    private fun nativeRoutesForStart(request: NavigationRequest): List<NativeRoutes.Option>? {
+        val message = Directions.nativeDriveError(request)
+        if (message == null) return request.nativeRoutes
+        nativeRequestGeneration++
+        pendingNavigation = null; navPermissionPending = false; safetyAlert = false
+        Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+        return null
     }
 
     /** Reuse PlaceSearch's real place parser/transport on a worker; no route-endpoint approximation.
@@ -1057,6 +1071,7 @@ class MainActivity : ComponentActivity() {
      * The same combined location/notification request is used when location is absent on API 33+. */
     private fun requestNativeTrip(request: NavigationRequest) {
         if (isFinishing || isDestroyed || pendingNavigation !== request || navigating) return
+        if (nativeRoutesForStart(request) == null) return
         if (!lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
             // Restored onCreate work cannot launch permissions yet; foreground entry protects the location service.
             lifecycleScope.launch {
@@ -1089,7 +1104,9 @@ class MainActivity : ComponentActivity() {
     private fun beginNativeTrip() {
         val request = pendingNavigation ?: return
         val native = mapView ?: return
-        if (isFinishing || isDestroyed || navigating || !request.hasCoordinates || !hasLocationPermission()) return
+        if (isFinishing || isDestroyed || navigating) return
+        val options = nativeRoutesForStart(request) ?: return
+        if (!request.hasCoordinates || !hasLocationPermission()) return
         if (!getSharedPreferences("ios-nav-settings", MODE_PRIVATE).getBoolean("safetyAck", false)) { safetyAlert = true; return }
         pendingNavigation = null; navPermissionPending = false; safetyAlert = false
         nativeDestination = destinationPlace(request)
@@ -1098,8 +1115,7 @@ class MainActivity : ComponentActivity() {
             .putBoolean("MapsDefaultAvoidTollsKey", request.avoidTolls)
             .putBoolean("MapsDefaultAvoidHighwaysKey", request.avoidHighways).apply()
         prepareNativeTrip()
-        Toast.makeText(this, "Native navigation calculates a new driving route to this destination; it may differ from the preview.", Toast.LENGTH_LONG).show()
-        native.startNavigation(request.lat, request.lon, request.name, false)
+        native.startNavigation(request.lat, request.lon, request.name, false, options, request.nativeRouteIndex)
         DiagLog.post("native nav started")
     }
 
@@ -1137,8 +1153,9 @@ class MainActivity : ComponentActivity() {
         PlaceSearch.results.firstOrNull { it.id == request.placeId && it.lat == request.lat && it.lon == request.lon }
             ?: PlaceResult(request.placeId ?: "marked:${request.lat},${request.lon}", request.name, null, null, request.lat, request.lon)
 
-    /** Save only values needed before native attachment; no Activity/View/token is serialized.
-     * ActivityResultRegistry retains launched permission delivery; the explicit flag prevents a second prompt. */
+    /** Save destination values only; never serialize native routes, selected route geometry or tokens.
+     * A running native session reattaches unchanged. A restored pending request must choose a preview again;
+     * the ActivityResultRegistry may still deliver its old permission result, which is ignored after rejection. */
     private fun saveNativeRequest(request: NavigationRequest): Bundle = Bundle().apply {
         putString("id", request.placeId); putString("name", request.name)
         putDouble("lat", request.lat); putDouble("lng", request.lon)
@@ -1167,7 +1184,7 @@ class MainActivity : ComponentActivity() {
         navPermissionPending = pendingNavigation != null && state?.getBoolean("native.permission") == true
         val pending = pendingNavigation
         if (pending != null) {
-            if (!navPermissionPending) resolveNativeDestination(pending)
+            nativeRoutesForStart(pending) // Bundle deliberately contains no native route references: show recovery text.
             return
         }
         val saved = native.savedTrip() ?: return

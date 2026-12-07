@@ -201,3 +201,5 @@
 ## Public-repo hazards
 - iosmaps-rea local.properties holds MAPS_API_KEY (AIza...) -> never commit local.properties; .gitignore it; scan for AIza before push.
 - Strip Claude co-author trailer before push (github rule).
+
+- 2026-12-07 slice 5d app side: Drive previews from NativeRoutes; GO passes the picked option set+index to NativeMapHost.startNavigation. Codex static review OK (/tmp/inu-codex7/review.md). Compile via CI only; on-device UNVERIFIED.

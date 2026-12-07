@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import android.os.Handler
 import android.os.Looper
 import android.widget.Toast
+import com.iosmaps.renderer.demo.NativeRoutes
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.tween
@@ -84,9 +85,10 @@ import java.time.format.DateTimeFormatter
  * From/To group (Your Location / destination / Add Stop with mic + reorder handles), then route rows
  * ("N min", "h:mm ETA · X mi", via-description) each with a green GO that starts turn-by-turn on the same map (MainActivity.startNavigation).
  *
- * Routes come from the Routes API computeRoutes (contract read 2026-11-30 with curl: placeId destination
- * accepted for DRIVE/WALK/BICYCLE/TRANSIT; duration "414s", distanceMeters, description, encodedPolyline;
- * languageCode must be set or instructions come back in a local language). Rideshare has no API → message.
+ * Drive previews use NativeRoutes.fetchDrive; GO retains those same native route objects and selected index.
+ * Walk/Cycle/Transit keep Routes API computeRoutes, its existing field masks, parsing and enrichment.
+ * Native Drive accepts two endpoints and current departure only; unsupported plans show a visible status.
+ * Rideshare has no API → message.
  * The map side (route lines, camera fit, tap-a-line-to-select) lives in MainActivity via [onRoutesChanged].
  * Logs: "dir ..." to DiagLog (imelog iosmaps-map). Icons: original CoreGlyphs @3x previews (journal).
  *
@@ -108,11 +110,14 @@ enum class TravelMode(val api: String?, val icon: Int, val label: String) {
     Ride(null, R.drawable.sf_figure_wave, "Ride"),
 }
 
-/** Purpose: carry each alternative's opaque Drive token with its displayed geometry.
- * Invocation: Routes parsing, route row GO. Contract: token stays in memory/NavigationRequest, never diagnostics;
- * userPosition is the request's coordinate snapshot for any reordered Your Location stop, not a new fix.
- * Absent tokens do not imply exact route parity. Verification: SDK8.1 signatures; runtime pending. */
-data class RouteOption(val seconds: Long, val meters: Int, val description: String?, val points: List<Pair<Double, Double>>, val routeToken: String?, val userPosition: Pair<Double, Double>?, val steps: List<RouteStepDetail> = emptyList()) {
+/** Purpose: keep the exact native Drive route beside its existing preview values.
+ * Invocation: provider mapping on a worker, preview drawing and GO. Contract: nativeOption is never rebuilt
+ * from a polyline or serialized; nativeDestination is the exact resolved endpoint used by that fetch.
+ * userPosition remains the request's location snapshot. Native Option.steps is a count, not instruction text;
+ * real maneuvers stay inside nativeOption for guidance, so Drive's presentation steps remain empty.
+ * Verification: NativeRoutes.Option and every RouteOption consumer read; runtime acceptance below. */
+data class RouteOption(val seconds: Long, val meters: Int, val description: String?, val points: List<Pair<Double, Double>>, val routeToken: String?, val userPosition: Pair<Double, Double>?, val steps: List<RouteStepDetail> = emptyList(),
+    val nativeOption: NativeRoutes.Option? = null, val nativeDestination: Pair<Double, Double>? = null) {
     // Purpose/Invocation: compute constructs alternatives on fetch's worker before main publication.
     // Contract: immutable value geometry and cumulative distances; no native map/View access off main.
     // Verification: constructor/caller review and PSI; perf: geometry preparation span on next phone use.
@@ -143,6 +148,8 @@ enum class DirectionsStatus(val message: String?, val canRetry: Boolean = false)
     Ready(null),
     RideUnavailable("Ride booking isn't available"),
     TransitStopsUnavailable("Stops aren't available for Transit"),
+    DriveStopsUnavailable("Driving directions currently support one destination. Remove extra stops to see a route."),
+    DriveDepartureUnavailable("Scheduled driving routes aren't available. Choose Leave Now to see a route."),
 }
 
 /**
@@ -183,6 +190,30 @@ object Directions {
     /** GO hand-off: MainActivity turns the shared map into turn-by-turn in place (no new screen, user 2026-12-01). */
     internal var onStartNavigation: (NavigationRequest) -> Unit = {}
     private var gen = 0
+    internal val routeGeneration: Int get() = gen
+
+    /** GO and every delayed native start recheck this same main-thread gate.
+     * Missing restored references, non-user origins and changed preview generations never select a fallback.
+     * A selection change during safety/permission also requires a fresh explicit GO. */
+    internal fun nativeDriveError(request: NavigationRequest): String? {
+        val options = request.nativeRoutes
+            ?: return "Route choices were lost. Open Directions and choose your driving route again."
+        if (!request.nativeOriginIsUser) return "Navigation needs a route from Your Location. Change the start in Directions and choose a route again."
+        if (place == null || mode != TravelMode.Drive || routesMode != TravelMode.Drive ||
+            status != DirectionsStatus.Ready || routesStale || request.nativeRouteGeneration != gen ||
+            stops.size != 2 || stops.first().placeId != null ||
+            request.avoidTolls != avoidTolls || request.avoidHighways != avoidHighways ||
+            request.nativeRouteIndex !in options.indices || request.nativeRouteIndex != selected ||
+            options.size != routes.size || routes.indices.any { routes[it].nativeOption !== options[it] } ||
+            options.any { it.steps <= 0 || it.points.size < 2 }) {
+            return "The route choices changed. Review Directions and tap GO on your route again."
+        }
+        val destination = routes[request.nativeRouteIndex].nativeDestination
+        if (!request.hasCoordinates || destination == null || request.lat != destination.first || request.lon != destination.second) {
+            return "The route destination changed. Review Directions and choose your route again."
+        }
+        return null
+    }
     private val main = Handler(Looper.getMainLooper())
     private var closedPresentation by mutableStateOf<DirectionsPresentation?>(null)
     private var locationOwner: Any? = null
@@ -339,6 +370,23 @@ object Directions {
         val from = PlaceSearch.userProvider()
         if (from == null && snapshot.any { it.placeId == null }) { dropStale(); status = locationStatus(); DiagLog.post("dir no location"); return }
         status = DirectionsStatus.Loading
+        if (reqMode == TravelMode.Drive) {
+            if (snapshot.size != 2 || departAtMs > System.currentTimeMillis() + 60_000) {
+                dropStale()
+                status = if (snapshot.size != 2) DirectionsStatus.DriveStopsUnavailable else DirectionsStatus.DriveDepartureUnavailable
+                return
+            }
+            // Capture avoids on main; endpoint lookup and geometry construction stay on workers.
+            fetchNativeDrive(g, from, snapshot, avoidTolls, avoidHighways) { list ->
+                if (g == gen) {
+                    routes.clear(); routes.addAll(list.orEmpty()); selected = 0; routesStale = false; routesMode = reqMode; hideStaleRoutes = false
+                    status = when { list == null -> DirectionsStatus.Failed; list.isEmpty() -> DirectionsStatus.Empty; else -> DirectionsStatus.Ready }
+                    DiagLog.post("dir routes mode=$api n=${list?.size}")
+                    onRoutesChanged()
+                }
+            }
+            return
+        }
         Thread {
             val list = compute(from, snapshot, api)
             main.post {
@@ -361,6 +409,63 @@ object Directions {
                         list.forEach { it.elevationFinished = true }
                     }
                 }
+            }
+        }.start()
+    }
+
+    /** Native two-endpoint Drive adapter. Places resolution reuses the existing worker-only helper;
+     * native callbacks arrive on main, then value geometry is prepared off main before publication.
+     * Every error reaches the existing Failed/Retry UI; no Google route or destination-only fallback.
+     * Generation checks occur only on main and guard lookup, native reply and geometry publication. */
+    private fun fetchNativeDrive(g: Int, from: Pair<Double, Double>?, snapshot: List<Stop>,
+        tolls: Boolean, highways: Boolean, publish: (List<RouteOption>?) -> Unit) {
+        fun coordinate(stop: Stop): Pair<Double, Double>? {
+            val value = when {
+                stop.placeId == null -> from
+                stop.lat != null && stop.lon != null -> stop.lat to stop.lon
+                isMarkedId(stop.placeId) -> null
+                else -> PlaceSearch.resolveNavigationPlace(stop.placeId)?.let { it.lat to it.lon }
+            }
+            return value?.takeIf { it.first.isFinite() && it.second.isFinite() &&
+                it.first in -90.0..90.0 && it.second in -180.0..180.0 }
+        }
+        Thread {
+            val endpoints = try {
+                val origin = coordinate(snapshot.first())
+                val destination = coordinate(snapshot.last())
+                if (origin != null && destination != null) origin to destination else null
+            } catch (_: Exception) { null }
+            main.post {
+                if (g != gen) return@post
+                if (endpoints == null) { publish(null); return@post }
+                val (origin, destination) = endpoints
+                try {
+                    NativeRoutes.fetchDrive(origin.first, origin.second, destination.first, destination.second, tolls, highways,
+                        object : NativeRoutes.Callback {
+                            override fun onRoutes(options: List<NativeRoutes.Option>) {
+                                if (g != gen) return
+                                Thread {
+                                    val list = try {
+                                        if (options.isEmpty()) null else options.map { option ->
+                                            require(option.steps > 0 && option.points.size >= 2)
+                                            val points = option.points.map { point ->
+                                                require(point.size >= 2 && point[0].isFinite() && point[1].isFinite() &&
+                                                    point[0] in -90.0..90.0 && point[1] in -180.0..180.0)
+                                                point[0] to point[1]
+                                            }
+                                            RouteOption(seconds = option.seconds, meters = option.meters,
+                                                description = listOfNotNull(option.label?.takeIf { it.isNotBlank() },
+                                                    option.name?.takeIf { it.isNotBlank() }).joinToString(" · ").ifBlank { null },
+                                                points = points, routeToken = null, userPosition = from,
+                                                nativeOption = option, nativeDestination = destination)
+                                        }
+                                    } catch (_: Exception) { null }
+                                    main.post { if (g == gen) publish(list) }
+                                }.start()
+                            }
+                            override fun onError(reason: String) { if (g == gen) publish(null) }
+                        })
+                } catch (_: Exception) { publish(null) }
             }
         }.start()
     }
@@ -518,13 +623,20 @@ internal fun DirectionsPanel(presentation: DirectionsPresentation, interactive: 
                         Toast.makeText(context, "Turn-by-turn navigation isn't available for ${presentation.mode.label}", Toast.LENGTH_LONG).show()
                         return@RouteRow
                     }
+                    if (presentation.mode == TravelMode.Drive) {
+                        if (Directions.routesStale || Directions.status != DirectionsStatus.Ready || Directions.routes.getOrNull(i) !== r) {
+                            Toast.makeText(context, "The route choices changed. Review Directions and tap GO again.", Toast.LENGTH_LONG).show()
+                            return@RouteRow
+                        }
+                        Directions.select(i)
+                    }
                     DiagLog.post("dir go route=$i mode=${Directions.mode.name}")
-                    // SDK starts at the phone; omit only the planned origin, preserving every later stop.
-                    // Empty ID denotes a coordinate stop; parallel arrays retain the route's original fix.
+                    // Preserve existing stop metadata. Drive uses the exact endpoint and Option set
+                    // from this preview; the shared start gate rejects a planned non-user origin.
                     val destinationStops = presentation.stops.drop(1)
                     val last = destinationStops.lastOrNull() ?: return@RouteRow
-                    if (Directions.stops.first().placeId != null) Toast.makeText(context, "Navigation starts from your location", Toast.LENGTH_SHORT).show()
-                    val lastCoordinates = if (last.placeId == null) r.userPosition
+                    if (presentation.mode != TravelMode.Drive && Directions.stops.first().placeId != null) Toast.makeText(context, "Navigation starts from your location", Toast.LENGTH_SHORT).show()
+                    val lastCoordinates = if (presentation.mode == TravelMode.Drive) r.nativeDestination else if (last.placeId == null) r.userPosition
                         else if (last.lat != null && last.lon != null) last.lat to last.lon
                         else if (last.placeId == place.id) place.lat to place.lon else null
                     val multi = destinationStops.size > 1
@@ -533,7 +645,11 @@ internal fun DirectionsPanel(presentation: DirectionsPresentation, interactive: 
                         if (multi) destinationStops.map { it.name } else emptyList(),
                         if (multi) destinationStops.map { if (it.placeId == null) r.userPosition?.first ?: Double.NaN else if (isMarkedId(it.placeId)) it.lat ?: Double.NaN else Double.NaN } else emptyList(),
                         if (multi) destinationStops.map { if (it.placeId == null) r.userPosition?.second ?: Double.NaN else if (isMarkedId(it.placeId)) it.lon ?: Double.NaN else Double.NaN } else emptyList(),
-                        Directions.avoidTolls, Directions.avoidHighways))
+                        Directions.avoidTolls, Directions.avoidHighways,
+                        nativeRoutes = if (presentation.mode == TravelMode.Drive) Directions.routes.mapNotNull { it.nativeOption } else null,
+                        nativeRouteIndex = if (presentation.mode == TravelMode.Drive) Directions.selected else -1,
+                        nativeRouteGeneration = Directions.routeGeneration,
+                        nativeOriginIsUser = Directions.stops.firstOrNull()?.placeId == null))
                 })
                 }
             }
