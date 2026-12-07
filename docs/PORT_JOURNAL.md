@@ -10,6 +10,16 @@
   (b) build the repo starting from iosmaps-rea (the UI app) and swap its map host to the native renderer;
   (c) model the layer's behaviour on REA findings of iOS Maps/VectorKit (use the running retained REA sessions, never one-shot), NOT on Google Map API semantics.
   ORDER: 1 copy iosmaps-rea app -> 2 add renderer-core (green commit) -> 3 remove Nav SDK + wire native nav -> 4 map layer from REA (last) -> 5 build, secret scan, push.
+- 2026-12-07 ~13:20 REPO LIVE: https://github.com/IvanChanPing/iosmaps-native-ui (PUBLIC), first commit 4cb2b06 pushed
+  (no Claude trailer). USER: "use newest from session 1 and 2" -> re-imported session-1 WORKING TREE (5cecfd0 + its
+  uncommitted edits + new BlurPreferences/NativePhotoBackdrop/PlaceHeaderBackdrop/drawable-nodpi; excluded .validation*,
+  diagnostics/, docs/ios-reference/, backups, apks) and renderer-core @ 9c90543. USER DECISIONS: SF font committed with
+  NOTICE-FONT.md "replace later"; box address injected at build time (IOSMAPS_DIAG_HOST, blank = all uploaders off;
+  re-apply via `SCRUB_HOST=<host> python3 -I tools/scrub_diag_host.py` after every app/ re-import); build on GitHub
+  Actions (.github/workflows/build.yml, :map:assembleDebug + :app:assembleRelease). applicationId = com.iosmaps.nativeui
+  (standalone). CI signs with runner debug key (no update-over yet; add keystore secret later).
+  NEXT: read first CI result (bg watch -> /tmp/inu-ci-watch.log); then step 3 (drop rea flyover dupes + Google map/Nav SDK,
+  host :map NativeMapView + IosNavView in MainScreen), step 4 map layer from REA.
 - 2026-12-07 ~13:05 STEP 1+2 DONE (files only, not built, not committed): git init (branch main) in this folder;
   iosmaps-rea a5fb7aa imported via git archive minus backups/ and *.apk; renderer-core @ 1bc6866 imported byte-identical;
   new :map library module (map/build.gradle.kts + map/src/main/AndroidManifest.xml) reads renderer sources in place,

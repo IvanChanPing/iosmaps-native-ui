@@ -30,9 +30,18 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
     externalNativeBuild { cmake { path = file("../renderer-core/CMakeLists.txt") } }
-    sourceSets.getByName("main") {
+}
+
+// Source sets go through the AGP 9 public DSL type explicitly. CI run 47825707140 failed with a ClassCastException:
+// `android { sourceSets.getByName("main") { } }` compiled against the OLD com.android.build.gradle.api.AndroidLibrarySourceSet,
+// but AGP 9's container holds com.android.build.api.dsl.AndroidLibrarySourceSet (verified with javap on gradle-api-9.2.0.jar).
+// Built-in Kotlin compiles .kt only from the `kotlin` set (developer.android.com/build/migrate-to-built-in-kotlin), and the
+// renderer mixes .java and .kt in one folder, so the folder goes into both sets.
+extensions.configure<com.android.build.api.dsl.LibraryExtension> {
+    sourceSets.named("main") {
         val up = "../renderer-core/android-demo/app/src/main"
         java.srcDir("$up/java")
+        kotlin.srcDir("$up/java")
         assets.srcDir("$up/assets")
         manifest.srcFile("src/main/AndroidManifest.xml")
     }
