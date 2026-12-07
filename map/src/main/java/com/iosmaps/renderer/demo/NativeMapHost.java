@@ -70,6 +70,8 @@ public final class NativeMapHost extends FrameLayout {
 
     private final NativeMapView map;
     private final NavMapOverlay overlay;
+    private final NativeMarkerLayer markers;
+    private NativeMarkerLayer.MarkerClickListener markerClickListener;
     private final float density;
     private final GestureDetector tapDetector;
     private TileStore tiles;
@@ -88,6 +90,8 @@ public final class NativeMapHost extends FrameLayout {
         density = context.getResources().getDisplayMetrics().density;
         map = new NativeMapView(context);
         addView(map, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
+        markers = new NativeMarkerLayer(context, map);   // slice 2 browse pins: above the map, below the nav overlay
+        addView(markers, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
         overlay = new NavMapOverlay(context, map);   // draws only; touches fall through to the map (MapActivity contract)
         addView(overlay, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
         overlay.setOnCamera(this::onCameraPublished);   // the overlay owns map.setCameraListener and forwards it here
@@ -95,6 +99,13 @@ public final class NativeMapHost extends FrameLayout {
         tapDetector = new GestureDetector(context, new GestureDetector.SimpleOnGestureListener() {
             @Override public boolean onDown(MotionEvent e) { return true; }
             @Override public boolean onSingleTapConfirmed(MotionEvent e) {
+                // Google semantics: a tap on a marker goes to the marker listener and never also to the map tap.
+                NativeMarkerLayer.Marker hit = markers.hit(e.getX(), e.getY());
+                if (hit != null) {
+                    DiagLog.log("host marker tap title=" + hit.getTitle());
+                    if (markerClickListener != null) markerClickListener.onMarkerClick(hit);
+                    return true;
+                }
                 if (tapListener != null) tapListener.onTap(e.getX(), e.getY());
                 return true;
             }
@@ -125,6 +136,9 @@ public final class NativeMapHost extends FrameLayout {
     public void setCameraListener(CameraListener l) { cameraListener = l; }
     public void setLongPressListener(LongPressListener l) { longPressListener = l; }
     public void setTapListener(TapListener l) { tapListener = l; }
+    /** Slice 2: browse markers (NativeMarkerLayer). Marker taps go here first; a hit never reaches the tap listener. */
+    public NativeMarkerLayer.Marker addMarker(double lat, double lng, android.graphics.Bitmap icon) { return markers.addMarker(lat, lng, icon); }
+    public void setMarkerClickListener(NativeMarkerLayer.MarkerClickListener l) { markerClickListener = l; }
     /** Slice 1: cancel app-owned camera drivers on finger-down, including within a moving interval.
      * Dispatch observation only; native gestures/NavMapOverlay keep their existing listener ownership. */
     public void setUserTouchListener(Runnable l) { userTouchListener = l; }
@@ -157,6 +171,7 @@ public final class NativeMapHost extends FrameLayout {
         double la = map.centerLat(), ln = map.centerLng(); float s = map.zoomValue(), p = map.pitch(), b = map.bearingRad();
         if (la == lastLat && ln == lastLng && s == lastScale && p == lastPitch && b == lastBearing) return;
         lastLat = la; lastLng = ln; lastScale = s; lastPitch = p; lastBearing = b;
+        markers.onCamera();
         if (!moving) {
             moving = true;
             int reason = animating ? REASON_API_ANIMATION : (fingerDown || touchedSinceIdle) ? REASON_GESTURE : REASON_DEVELOPER_ANIMATION;
