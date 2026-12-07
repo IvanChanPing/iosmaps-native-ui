@@ -38,7 +38,7 @@ internal data class LatLngBounds(val southwest: LatLng, val northeast: LatLng) {
 }
 private fun wrapLongitude(v: Double) = ((v + 180.0) % 360.0 + 360.0) % 360.0 - 180.0
 
-// TODO(slice 2/3): remove these explicit conversions together with the guarded Google visuals.
+// TODO(slice 3): remove this explicit conversion together with the guarded Google route visuals.
 internal fun LatLng.toGoogle() = com.google.android.gms.maps.model.LatLng(latitude, longitude)
 
 internal sealed interface Slice1CameraUpdate {

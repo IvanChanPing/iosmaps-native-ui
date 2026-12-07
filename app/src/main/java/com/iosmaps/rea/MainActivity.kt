@@ -39,6 +39,7 @@ import kotlin.math.roundToInt
 import androidx.core.content.ContextCompat
 import com.iosmaps.rea.Slice1CameraUpdates as CameraUpdateFactory
 import com.iosmaps.renderer.demo.NativeMapHost
+import com.iosmaps.renderer.demo.NativeMarkerLayer.Marker as NativeMarker
 import com.google.android.gms.maps.GoogleMap
 import com.google.android.gms.maps.model.MapStyleOptions
 import com.google.android.gms.maps.model.Marker
@@ -66,7 +67,8 @@ import androidx.compose.ui.viewinterop.AndroidView
  *
  * Slice 1b: the full-bleed browse surface is one NativeMapHost. NativeSlice1Map delegates camera,
  * projection, padding, listeners and location centering to it; Compose retains the existing chrome.
- * TODO(slice 2): pins, POI clicks and location artwork. TODO(slice 3): route lines and time labels.
+ * Slice 2b: result/marked/favourite/Home/Work pins use native markers. TODO(slice 2): POI clicks and location artwork.
+ * TODO(slice 3): route lines and time labels.
  * TODO(slice 4): map modes/styles/traffic/colour scheme and glass snapshots.
  * TODO(slice 5): native turn-by-turn UI/session. SDK implementations remain behind explicit guards;
  * GO reports that deferral and does not create Google navigation or hide the browse screen.
@@ -251,7 +253,7 @@ class MainActivity : ComponentActivity() {
                 if (PlaceSearch.selectedId == null) PlaceSearch.userProvider()?.let { (lat, lon) -> LookAroundState.prefetch(lat, lon) }
             }
         })
-        // TODO(slice 2/3/4/5): marker/line/POI/mode/snapshot/nav readiness belongs to later native owners.
+        // TODO(slice 2/3/4/5): POI/location artwork, route lines/labels, modes/snapshots and nav readiness stay deferred.
         // Do not fake Google's map-loaded callback from construction, layout, camera idle or tile arrival.
         GlassBackdrop.onImage = { trackGlass(map, mv) }
         wireMapChrome(map)
@@ -572,8 +574,8 @@ class MainActivity : ComponentActivity() {
      * place ID, main thread via snapshotFlow); tag = the PlaceResult so the existing marker-click branch opens its card.
      * Visual: gold (iOS systemYellow) circle, white ring + white star, LiveTune.favouriteMarkerDp; drawn under result pins.
      * Badge look chosen to match our small result badges; the exact iOS favourite map glyph is not yet captured. */
-    private fun wireFavouriteMarkers(map: GoogleMap) {
-        val shown = HashMap<String, Marker>()
+    private fun wireFavouriteMarkers(map: NativeSlice1Map) {
+        val shown = HashMap<String, NativeMarker>()
         val icon by lazy { favouriteStarIcon() }
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
@@ -581,8 +583,10 @@ class MainActivity : ComponentActivity() {
                     val ids = favs.map { it.id }.toSet()
                     shown.keys.filter { it !in ids }.forEach { shown.remove(it)?.remove() }
                     favs.filter { it.id !in shown }.forEach { p ->
-                        map.addMarker(MarkerOptions().position(LatLng(p.lat, p.lon).toGoogle()).anchor(0.5f, 0.5f).icon(icon)
-                            .zIndex(-1f).title(p.name))?.let { m -> m.tag = p; shown[p.id] = m }
+                        map.addMarker(LatLng(p.lat, p.lon), icon).also { m ->
+                            m.setAnchor(0.5f, 0.5f); m.zIndex = -1f; m.title = p.name
+                            m.tag = p; shown[p.id] = m
+                        }
                     }
                     DiagLog.post("favourite stars shown=${shown.size}")
                 }
@@ -596,15 +600,17 @@ class MainActivity : ComponentActivity() {
      * PlaceResult so the existing marker-click branch opens its card. Visual: homeWorkMarker — cyan (Home) / brown (Work)
      * round badge, white ring + white house/briefcase, LiveTune.homeWorkMarkerDp. iOS swaps to a big balloon when zoomed
      * close — not ported (one badge at every zoom). Logs: "home/work markers shown=N". Status: source only. */
-    private fun wireHomeWorkMarkers(map: GoogleMap) {
-        val shown = ArrayList<Marker>()
+    private fun wireHomeWorkMarkers(map: NativeSlice1Map) {
+        val shown = ArrayList<NativeMarker>()
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 snapshotFlow { HomeWorkPlaces.home to HomeWorkPlaces.work }.collect { (home, work) ->
                     shown.forEach { it.remove() }; shown.clear()
                     listOfNotNull(home?.let { "home" to it }, work?.let { "work" to it }).forEach { (slot, p) ->
-                        map.addMarker(MarkerOptions().position(LatLng(p.lat, p.lon).toGoogle()).anchor(0.5f, 0.5f).icon(homeWorkIcon(slot))
-                            .zIndex(-0.5f).title(if (slot == "home") "Home" else "Work"))?.let { m -> m.tag = p; shown += m }
+                        map.addMarker(LatLng(p.lat, p.lon), homeWorkIcon(slot)).also { m ->
+                            m.setAnchor(0.5f, 0.5f); m.zIndex = -0.5f; m.title = if (slot == "home") "Home" else "Work"
+                            m.tag = p; shown += m
+                        }
                     }
                     DiagLog.post("home/work markers shown=${shown.size}")
                 }
@@ -612,7 +618,8 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun homeWorkIcon(slot: String): BitmapDescriptor {
+    /** Native marker snapshot: existing pixel geometry, immutable software storage, never recycled while shown. */
+    private fun homeWorkIcon(slot: String): Bitmap {
         val d = resources.displayMetrics.density
         val px = (LiveTune.homeWorkMarkerDp * d).roundToInt().coerceAtLeast(8)
         val bmp = Bitmap.createBitmap(px, px, Bitmap.Config.ARGB_8888)
@@ -626,10 +633,11 @@ class MainActivity : ComponentActivity() {
             val inset = (px * 0.22f).roundToInt()
             g.setBounds(inset, inset, px - inset, px - inset); g.draw(c)
         }
-        return BitmapDescriptorFactory.fromBitmap(bmp)
+        return checkNotNull(bmp.copy(Bitmap.Config.ARGB_8888, false))
     }
 
-    private fun favouriteStarIcon(): BitmapDescriptor {
+    /** Shared native favourite snapshot: drawn once per map owner and retained unchanged by every star marker. */
+    private fun favouriteStarIcon(): Bitmap {
         val d = resources.displayMetrics.density
         val px = (LiveTune.favouriteMarkerDp * d).roundToInt().coerceAtLeast(8)
         val bmp = Bitmap.createBitmap(px, px, Bitmap.Config.ARGB_8888)
@@ -642,7 +650,7 @@ class MainActivity : ComponentActivity() {
             star.setBounds(inset, inset, px - inset, px - inset)
             star.setTint(android.graphics.Color.WHITE); star.draw(c)
         }
-        return BitmapDescriptorFactory.fromBitmap(bmp)
+        return checkNotNull(bmp.copy(Bitmap.Config.ARGB_8888, false))
     }
 
     /** Purpose: reconcile the single retained mark through the existing result renderer, alongside search pins.
@@ -652,12 +660,11 @@ class MainActivity : ComponentActivity() {
      * Visual: persistent red marked pin, tappable to reopen its card. Verification: source/PSI; device gestures pending. */
     private fun wirePlaceSearch(map: NativeSlice1Map) {
         resultPinMotion?.close()
-        // TODO(slice 2): do not create descriptors, workers or Google markers on the native-only host.
-        val pins = map.deferredGoogleMap?.let { ResultPinMotion(it, resources.displayMetrics.density, resources) }.also { resultPinMotion = it }
+        // Slice 2b: the retained worker, frame batches and animation samples now publish native bitmap markers.
+        val pins = ResultPinMotion(map, resources.displayMetrics.density, resources).also { resultPinMotion = it }
         val dismissedPinIds = mutableSetOf<String>()
         fun showPins(places: List<PlaceResult> = PlaceSearch.results.toList(), onPublished: () -> Unit = {}) {
-            if (pins == null) onPublished() // TODO(slice 2): results still publish and fly without a marker renderer.
-            else pins.show(places.filterNot { isMarkedId(it.id) || it.id in dismissedPinIds } + listOfNotNull(PlaceSearch.markedPlace), onPublished)
+            pins.show(places.filterNot { isMarkedId(it.id) || it.id in dismissedPinIds } + listOfNotNull(PlaceSearch.markedPlace), onPublished)
         }
         val refreshMarkedPins: () -> Unit = { showPins() }
         markedPinsChanged = refreshMarkedPins
@@ -675,7 +682,7 @@ class MainActivity : ComponentActivity() {
         }
         PlaceSearch.onResultsShown = { places, flyCamera ->
             dismissedPinIds.clear()
-            showPins(places) { DiagLog.post("search pins=${pins?.markers?.size ?: 0}") }
+            showPins(places) { DiagLog.post("search pins=${pins.markers.size}") }
             if (flyCamera) when (places.size) {
                 0 -> Unit
                 1 -> flyCameraTo(map, LatLng(places[0].lat, places[0].lon), 16f, "result")
@@ -687,14 +694,14 @@ class MainActivity : ComponentActivity() {
         }
         PlaceSearch.onPlaceSelected = { p ->
             dismissedPinIds -= p.id
-            showPins { pins?.markers?.firstOrNull { (it.tag as? PlaceResult)?.id == p.id }?.showInfoWindow() }
+            showPins { pins.markers.firstOrNull { (it.tag as? PlaceResult)?.id == p.id }?.showInfoWindow() }
             val from = map.cameraPosition.target; val d = FloatArray(1); android.location.Location.distanceBetween(from.latitude, from.longitude, p.lat, p.lon, d)
             DiagLog.post("camera fly select dist=${(d[0] / 1000).toInt()}km ms=${LiveTune.placeFlyMs} pad=$appliedMapPadding") // padding changes during the fly are logged by DBG/jank setPadding
             FrameTrace.start(window, "placefly", 2500) // DBG/frame
             flyCameraTo(map, LatLng(p.lat, p.lon), 16f, "select")
             if (locationState != LocationState.Off) locationState = LocationState.Off
         }
-        map.deferredGoogleMap?.setOnMarkerClickListener { marker -> // TODO(slice 2/3): native marker/route-label hits.
+        map.setOnMarkerClickListener { marker -> // Native host dispatch; route-label creation stays guarded for slice 3.
             val routeTag = marker.tag as? RouteLabelTag
             if (routeTag != null) {
                 val index = Directions.routes.indexOfFirst { it === routeTag.route }
@@ -702,8 +709,8 @@ class MainActivity : ComponentActivity() {
                 true // route labels select without the default marker camera jump/info window
             } else {
                 // Codex lag item 6: a result marker is selected by our own flight + showInfoWindow (onPlaceSelected);
-                // returning false also ran the SDK's default camera move + info window (two camera owners). Consume ours,
-                // keep default handling for any other marker.
+                // returning false also ran the SDK's default camera move + info window (two camera owners). Consume ours.
+                // Preserve false for other tags; the native host currently has no default click action.
                 val result = marker.tag as? PlaceResult
                 // favourite stars carry a PlaceResult that may not be in the current results: open it directly then.
                 if (result != null) { if (PlaceSearch.results.any { it.id == result.id }) PlaceSearch.select(result) else PlaceSearch.openPlace(result); true } else false
@@ -718,8 +725,8 @@ class MainActivity : ComponentActivity() {
             }
         }
         showPins() // retained mark/results must also reappear after Activity/map recreation
-        // TODO(slice 2): retain marker implementations, invoke only once a native equivalent exists.
-        map.deferredGoogleMap?.let { wireFavouriteMarkers(it); wireHomeWorkMarkers(it) }
+        wireFavouriteMarkers(map)
+        wireHomeWorkMarkers(map)
     }
 
     /**
@@ -1382,7 +1389,7 @@ class MainActivity : ComponentActivity() {
         Directions.unbindLocation(directionsLocationOwner)
         if (Directions.onStartNavigation === goHandler) Directions.onStartNavigation = {}
         userPositionCache.close()
-        // Cancel pin callbacks before destroying their GoogleMap; later pin updates become no-ops.
+        // Cancel pin callbacks before releasing the native host; later pin updates become no-ops.
         if (PlaceSearch.onMarkedChanged === markedPinsChanged) PlaceSearch.onMarkedChanged = {}
         markedPinsChanged = null
         resultPinMotion?.close(); resultPinMotion = null

@@ -15,7 +15,24 @@
   adapter over NativeMapHost with once-only finish/cancel, layout-deferred requests, null GoogleMap seam for later slices).
   Applied by /tmp/inu-scripts/apply_plan.py (in-memory replay, each OLD unique, abort on mismatch) - all 103 edits + 6
   deletions clean. Reviewed by me: both new files, NativeMapHost touch hook (#104-106), lifecycle-runtime-compose 2.11.0
-  VERIFIED on Google Maven. 30 TODO(slice N) markers. Keys/box address scans clean. CI run 47849451948 for 09cece8 = SUCCESS (compiles; not run on a device). NEXT: then slice 2 (pins via
+  VERIFIED on Google Maven. 30 TODO(slice N) markers. Keys/box address scans clean. CI run 47849451948 for 09cece8 = SUCCESS (compiles; not run on a device).
+- 2026-12-07 ~16:45 SLICE 2a COMMITTED aed99d4: map/.../NativeMarkerLayer.java (new) + NativeMapHost addMarker/
+  setMarkerClickListener, marker hit-test before map tap, layer invalidated in onCameraPublished.
+  DECISION (verified by reading code): pins are a Canvas View above NativeMapView and below NavMapOverlay, NOT NavGlLayer,
+  because NativeMapView has ONE NavGlLayer DrawList (gpu.nav.submit) that NavMapOverlay.publishNavigation replaces wholesale,
+  NavGlLayer.Marker has no alpha/free rotation, and NativeMapView is final (no subclass merge) -> GL route would need
+  renderer-core edits. Same pattern as NavMapOverlay's own Canvas mode (NAV_GL_LAYER=0). Known limit: pins may trail
+  the GL map by <=1 frame while panning (UNVERIFIED on device). Info window = flag + log only; iOS selected-pin title
+  look not yet read from REA (OPEN ITEM).
+- SLICE 2b IN PROGRESS: Codex Sol 6.1 planning app-side port (brief /tmp/inu-codex3/brief.txt -> /tmp/inu-codex3/plan.md,
+  rc in /tmp/inu-codex3/rc); CI run 47851636609 for aed99d4 = SUCCESS (compiles; not run on a device). Then: apply_plan.py dry run -> review -> --write ->
+  gh-commit-files.sh -> CI.
+- 2026-12-07 ~15:35 SLICE 2b APPLIED: Codex plan /tmp/inu-codex3/plan.md (40 edits, all OLD unique, dry run + write OK).
+  ResultPinMotion now takes NativeSlice1Map and uses NativeMarkerLayer.Marker + Bitmap caches (immutable copies);
+  favourites + Home/Work markers wired again; marker click via NativeSlice1Map.setOnMarkerClickListener (host discards the
+  Boolean; no Google default camera-jump/info-window). Still guarded: route time labels (slice 3), POI taps, browse
+  my-location dot. Reviewed by me (full diff). NEXT: CI result for the slice 2b commit; then slice 3 (route lines + labels).
+  NEXT: then slice 2 (pins via
   NavGlLayer markers).
 - 2026-12-07 ~15:45 CI 47837617424 (7dbc572) GREEN: NativeMapHost compiles in :map.
   USER: "a lot of that work was already done in the native app, right?" -> DECISION: maximise reuse of the native app's own

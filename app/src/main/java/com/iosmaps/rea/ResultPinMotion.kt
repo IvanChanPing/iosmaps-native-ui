@@ -10,19 +10,15 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
 import android.view.animation.LinearInterpolator
-import com.google.android.gms.maps.GoogleMap
-import com.google.android.gms.maps.model.BitmapDescriptor
-import com.google.android.gms.maps.model.BitmapDescriptorFactory
-import com.google.android.gms.maps.model.LatLng
-import com.google.android.gms.maps.model.Marker
-import com.google.android.gms.maps.model.MarkerOptions
+import com.iosmaps.renderer.demo.NativeMarkerLayer.Marker
 import kotlin.math.roundToInt
 
 /**
  * Purpose: stop app-owned result pins appearing/disappearing abruptly. Built-in Google POIs are untouched.
- * Invocation: MainActivity.wirePlaceSearch results/clear; close before MapView destruction.
+ * Invocation: MainActivity.wirePlaceSearch results/clear; close before native host destruction.
  * Visual: white-ringed red circle, white pushpin and pointed tip; grow at the tip, sway, then settle.
- * Contract: SDK state is main-thread only; one worker prepares bitmap pixels. Identity retains unchanged pins.
+ * Contract: native marker state is main-thread only; one worker prepares immutable bitmaps, retained unchanged while shown.
+ * Identity retains unchanged pins; cache clearing never recycles shared marker pixels.
  * Generations guard animations/publication; close removes the pending frame callback and stops the pixel worker.
  * Removed pins lose their tag/title immediately, fade for 200 ms, then remove only if still unwanted.
  * Timed linear interpolation replays captured samples, never a physics animation. Artwork adapts the existing
@@ -31,8 +27,7 @@ import kotlin.math.roundToInt
  * not proof of native iOS 26 motion. Shared quantized bitmap frames avoid per-pin/per-frame raster allocation.
  * Verification: source review and syntax checks; Android build, performance and real UI acceptance pending.
  */
-// TODO(slice 2): retained SDK pin renderer; MainActivity never constructs it for NativeSlice1Map.
-internal class ResultPinMotion(private val map: GoogleMap, private val density: Float, private val res: android.content.res.Resources) {
+internal class ResultPinMotion(private val map: NativeSlice1Map, private val density: Float, private val res: android.content.res.Resources) {
     private class Entry(val marker: Marker) {
         var small = false // true = unselected small category marker, false = selected balloon
         var animation: ValueAnimator? = null
@@ -41,9 +36,9 @@ internal class ResultPinMotion(private val map: GoogleMap, private val density: 
         var frame = -1
     }
     private val entries = linkedMapOf<String, Entry>()
-    private val icons = mutableMapOf<Int, BitmapDescriptor>()
-    private val markedIcons = mutableMapOf<Int, BitmapDescriptor>()
-    private val smallIcons = mutableMapOf<BadgeKey, BitmapDescriptor>()
+    private val icons = mutableMapOf<Int, Bitmap>()
+    private val markedIcons = mutableMapOf<Int, Bitmap>()
+    private val smallIcons = mutableMapOf<BadgeKey, Bitmap>()
     @Volatile private var closed = false
     private val main = android.os.Handler(android.os.Looper.getMainLooper())
     private val frames = android.view.Choreographer.getInstance()
@@ -58,7 +53,7 @@ internal class ResultPinMotion(private val map: GoogleMap, private val density: 
     private var wantedIds = emptySet<String>()
     init {
         // Purpose/Invocation: prepare the same 25 shared animation frames on the existing pixel worker at startup.
-        // Contract: show queues behind this preparation; only main creates SDK descriptors. Close invalidates replies.
+        // Contract: show queues behind immutable bitmap preparation; only main mutates native markers. Close invalidates replies.
         // Visual: identical captured frame pixels and durations. Verification: PSI/source; perf: worker span on phone.
         pixelsWorker.execute {
             val started = System.nanoTime()
@@ -83,7 +78,7 @@ internal class ResultPinMotion(private val map: GoogleMap, private val density: 
         val missing = snapshot.filterNot { isMarkedId(it.id) || it.id == PlaceSearch.selectedId }
             .map { BadgeKey(placeGlyph(it.type), dp) }.distinct().filterNot { badgePixels.containsKey(it) }
         // Purpose/Invocation: search/selection/clear prepare pixels off main, then reconcile native pins in frame batches.
-        // Contract: only this worker decodes; descriptors/markers/animations stay main. A newer show/close invalidates all
+        // Contract: only this worker decodes/copies pixels; bitmap-cache publication, markers and animations stay main. A newer show/close invalidates all
         // queued publication and completion callbacks. Visual: existing pin artwork/animation duration is unchanged.
         // Verification: PSI/source and perf: preparation/batch spans; real phone frame impact remains unmeasured.
         if (missing.isEmpty() && framesReady) publish(snapshot, dp, request, onPublished)
@@ -126,7 +121,7 @@ internal class ResultPinMotion(private val map: GoogleMap, private val density: 
                 count++
             val old = entries[id]
             if (old != null) {
-                old.marker.position = LatLng(place.lat, place.lon)
+                old.marker.setPosition(place.lat, place.lon)
                 old.marker.title = place.name; old.marker.tag = place
                 val wantSmall = id != PlaceSearch.selectedId && !isMarkedId(id)
                 if (!old.retiring && old.small != wantSmall) { if (wantSmall) toSmall(old, place, badgeDp) else grow(old) }
@@ -148,9 +143,10 @@ internal class ResultPinMotion(private val map: GoogleMap, private val density: 
                 }
             } else {
                 val small = id != PlaceSearch.selectedId && !isMarkedId(id)
-                val marker = map.addMarker(MarkerOptions().position(LatLng(place.lat, place.lon)).title(place.name)
-                    .icon(if (small) smallIcon(placeGlyph(place.type), badgeDp) else icon(0))
-                    .anchor(0.5f, if (small) 0.5f else TIP / SIZE).alpha(0f)) ?: continue
+                val marker = map.addMarker(LatLng(place.lat, place.lon),
+                    if (small) smallIcon(placeGlyph(place.type), badgeDp) else icon(0)).also {
+                    it.title = place.name; it.setAnchor(0.5f, if (small) 0.5f else TIP / SIZE); it.alpha = 0f
+                }
                 marker.tag = place
                 val entry = Entry(marker).also { entries[id] = it; it.small = small }
                 if (small) { animate(entry, FADE_MS, { p -> marker.alpha = p }); continue }
@@ -213,15 +209,16 @@ internal class ResultPinMotion(private val map: GoogleMap, private val density: 
     /** Small marker = the iOS POI badge from placeGlyph (VectorKit style-11 artwork, 2 px per iOS point), scaled so a
      * 19 pt iOS circle is LiveTune.resultMarkerDp across; transit squares (22 pt) stay proportionally larger as on iOS.
      * The PNG box is centred on the badge, so the existing 0.5/0.5 anchor keeps the badge on the place. */
-    private fun smallIcon(badge: Int, dp: Float): BitmapDescriptor = smallIcons.getOrPut(BadgeKey(badge, dp)) {
-        BitmapDescriptorFactory.fromBitmap(checkNotNull(badgePixels[BadgeKey(badge, dp)]))
+    private fun smallIcon(badge: Int, dp: Float): Bitmap = smallIcons.getOrPut(BadgeKey(badge, dp)) {
+        checkNotNull(badgePixels[BadgeKey(badge, dp)])
     }
 
     private fun prepareBadge(key: BadgeKey): Bitmap {
         val src = BitmapFactory.decodeResource(res, key.badge, BitmapFactory.Options().apply { inScaled = false })
         val k = key.dp * density / IOS_POI_CIRCLE_PT / IOS_POI_PX_PER_PT
         val w = (src.width * k).roundToInt().coerceAtLeast(1); val h = (src.height * k).roundToInt().coerceAtLeast(1)
-        return Bitmap.createScaledBitmap(src, w, h, true)
+        // Native markers retain pixels instead of uploading a descriptor. Publish one immutable software snapshot.
+        return checkNotNull(Bitmap.createScaledBitmap(src, w, h, true).copy(Bitmap.Config.ARGB_8888, false))
     }
 
     /** Purpose/Contract: fixed-duration tween driver; invalidate before cancel, since cancel invokes end.
@@ -261,12 +258,12 @@ internal class ResultPinMotion(private val map: GoogleMap, private val density: 
         entries.clear(); icons.clear(); markedIcons.clear(); smallIcons.clear(); badgePixels.clear(); pinPixels.clear(); markPixels.clear()
     }
 
-    /** Purpose/Visual: adapt the existing Apple-reference circle/ring/tip/pushpin to Google's bitmap API.
+    /** Purpose/Visual: adapt the existing Apple-reference circle/ring/tip/pushpin to native marker bitmaps.
      * Invocation: entrance frames and marked grow's settled frame; marked style uses the same canvas and anchor.
      * Contract: 0.05 scale steps, maximum 25 cached frames per style; marked size/colors/dot use LiveTune.
      * Verification: original drawing geometry read; pixel fidelity and bitmap upload cost pending device test. */
-    private fun icon(frame: Int, marked: Boolean = false): BitmapDescriptor = (if (marked) markedIcons else icons).getOrPut(frame) {
-        BitmapDescriptorFactory.fromBitmap(checkNotNull((if (marked) markPixels else pinPixels)[frame]))
+    private fun icon(frame: Int, marked: Boolean = false): Bitmap = (if (marked) markedIcons else icons).getOrPut(frame) {
+        checkNotNull((if (marked) markPixels else pinPixels)[frame])
     }
 
     /** Worker-only pixel counterpart of icon; all Canvas/Path/Paint allocation stays off main. */
@@ -290,14 +287,14 @@ internal class ResultPinMotion(private val map: GoogleMap, private val density: 
         paint.color = if (marked) LiveTune.markedPinForeground else Color.WHITE
         if (marked) {
             canvas.drawCircle(cx, cy, r * LiveTune.markedPinDotRatio, paint)
-            return bitmap
+            return checkNotNull(bitmap.copy(Bitmap.Config.ARGB_8888, false))
         }
         canvas.drawCircle(cx, cy - r * 0.20f, r * 0.27f, paint)
         canvas.drawPath(Path().apply {
             moveTo(cx - r * 0.13f, cy + r * 0.02f); lineTo(cx + r * 0.13f, cy + r * 0.02f)
             lineTo(cx, cy + r * 0.50f); close()
         }, paint)
-        return bitmap
+        return checkNotNull(bitmap.copy(Bitmap.Config.ARGB_8888, false))
     }
 
     private fun sample(ms: Float, points: Array<FloatArray>): Float {

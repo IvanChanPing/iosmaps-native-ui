@@ -1,15 +1,17 @@
 package com.iosmaps.rea
 
+import android.graphics.Bitmap
 import android.graphics.PointF
 import android.os.Bundle
 import android.view.View
 import com.google.android.gms.maps.GoogleMap
 import com.iosmaps.renderer.demo.NativeMapHost
+import com.iosmaps.renderer.demo.NativeMarkerLayer
 
-/** Temporary slice boundary. Camera operations are real native calls; later Google rendering is never constructed.
+/** Temporary slice boundary. Camera and browse-marker operations are native; later Google rendering is never constructed.
  * UI thread only. No opaque Google CameraUpdate is inspected or sent to the renderer. */
 internal class NativeSlice1Map(val host: NativeMapHost) {
-    // TODO(slice 2/3/4/5): replace each guarded caller with its native owner, then delete this permanently null seam.
+    // TODO(slice 2/3/4/5): POI/location, routes, modes/snapshots and navigation stay guarded; browse pins are native.
     val deferredGoogleMap: GoogleMap? = null
     val cameraPosition: CameraPosition get() = host.camera.let { CameraPosition(LatLng(it.lat, it.lng), it.zoom, it.tilt, it.bearing) }
     val minZoomLevel: Float get() = host.minZoomLevel()
@@ -84,6 +86,11 @@ internal class NativeSlice1Map(val host: NativeMapHost) {
     fun setPadding(l: Int, t: Int, r: Int, b: Int) = host.setMapPadding(l, t, r, b)
     fun setOnMapLongClickListener(listener: (LatLng) -> Unit) = host.setLongPressListener { lat, lng -> listener(LatLng(lat, lng)) }
 
+    /** Slice 2b: UI-thread browse markers. Icons are physical-pixel snapshots; retain them unchanged until removal.
+     * ResultPinMotion owns animation/publication, while the host owns drawing and hit testing. */
+    fun addMarker(position: LatLng, icon: Bitmap): NativeMarkerLayer.Marker = host.addMarker(position.latitude, position.longitude, icon)
+    fun setOnMarkerClickListener(listener: (NativeMarkerLayer.Marker) -> Boolean) = host.setMarkerClickListener { marker -> listener(marker) }
+
     data class VisibleRegion(val latLngBounds: LatLngBounds?)
     inner class Projection {
         fun toScreenLocation(p: LatLng): PointF? = host.toScreen(p.latitude, p.longitude)?.let { PointF(it[0], it[1]) }
@@ -113,6 +120,7 @@ internal class NativeSlice1Map(val host: NativeMapHost) {
     fun close() {
         closed = true; begin()
         host.setCameraListener(null); host.setLongPressListener(null); host.setTapListener(null)
+        host.setMarkerClickListener(null)
         host.setUserTouchListener(null); onUserTouch = {}
         host.release()
     }
