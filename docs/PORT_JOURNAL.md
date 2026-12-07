@@ -204,3 +204,4 @@
 
 - 2026-12-07 slice 5d app side: Drive previews from NativeRoutes; GO passes the picked option set+index to NativeMapHost.startNavigation. Codex static review OK (/tmp/inu-codex7/review.md). Compile via CI only; on-device UNVERIFIED.
 - 2026-12-07 20:05 resume: CI run 47886717368 for 5886840 = SUCCESS (compile only). All user-requested items done (native nav port, pins hidden in nav, picked route driven, preview->nav line fade). Everything left is in docs/FIX_LATER.md; waiting for the user to pick the next item.
+- 2026-12-07 tile 403 ROOT CAUSE: NativeTileClient kept "?flags=..." on the tile URL; Apple Fastly route (Chicago DNS) 403s every flagged tileset, iOS sends a plain URL with the query moved into Maps-Tile-Style. Fixed in renderer-core NativeTileClient (now diverges from upstream). Box probes /tmp/tileprobe/*.py.
