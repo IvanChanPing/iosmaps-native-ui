@@ -76,6 +76,7 @@ public final class NativeMapHost extends FrameLayout {
     private CameraListener cameraListener;
     private LongPressListener longPressListener;
     private TapListener tapListener;
+    private Runnable userTouchListener;
     private int padL, padT, padR, padB;
     // animating is declared here, before the idleCheck lambda that reads it (JLS 8.3.3 forward-reference rule: a lambda
     // in a field initializer may not name a field declared below it).
@@ -124,12 +125,16 @@ public final class NativeMapHost extends FrameLayout {
     public void setCameraListener(CameraListener l) { cameraListener = l; }
     public void setLongPressListener(LongPressListener l) { longPressListener = l; }
     public void setTapListener(TapListener l) { tapListener = l; }
+    /** Slice 1: cancel app-owned camera drivers on finger-down, including within a moving interval.
+     * Dispatch observation only; native gestures/NavMapOverlay keep their existing listener ownership. */
+    public void setUserTouchListener(Runnable l) { userTouchListener = l; }
 
     @Override public boolean dispatchTouchEvent(MotionEvent ev) {
         int a = ev.getActionMasked();
         if (a == MotionEvent.ACTION_DOWN) {
             fingerDown = true; touchedSinceIdle = true;
             cancelAnimation(true);   // a touch interrupts a programmatic move, like an iOS gesture interrupting VKAnimation
+            if (userTouchListener != null) userTouchListener.run();
         } else if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL) {
             fingerDown = false; scheduleIdle();
         }

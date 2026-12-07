@@ -37,12 +37,10 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.collectLatest
 import kotlin.math.roundToInt
 import androidx.core.content.ContextCompat
-import com.google.android.gms.maps.CameraUpdateFactory
+import com.iosmaps.rea.Slice1CameraUpdates as CameraUpdateFactory
+import com.iosmaps.renderer.demo.NativeMapHost
 import com.google.android.gms.maps.GoogleMap
 import com.google.android.gms.maps.model.MapStyleOptions
-import com.google.android.gms.maps.model.CameraPosition
-import com.google.android.gms.maps.model.LatLng
-import com.google.android.gms.maps.model.LatLngBounds
 import com.google.android.gms.maps.model.Marker
 import com.google.android.gms.maps.model.MarkerOptions
 import com.google.android.gms.maps.model.BitmapDescriptor
@@ -62,31 +60,27 @@ import androidx.compose.ui.layout.layout
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.viewinterop.AndroidView
-import com.google.android.gms.maps.MapsInitializer
 
 /**
  * MainActivity — iOS Maps prototype home screen (launcher label "Maps").
  *
- * What it shows now ("mainMapSurface", the full-bleed map behind all UI): the native Google Maps
- * SDK map (user-supplied key in local.properties). User rule 2026-11-29: no WebView of
- * maps.apple.com ("that's a web browser"); Google SDK is the approved v1 fallback while a native
- * decoder/renderer for Apple's own vector tiles (cdn.apple-mapkit.com/md/v1/vtile, FlatBuffers-style)
- * is reverse-engineered.
- * The iOS Maps main-screen chrome (search card, floating buttons) is layered on top once REA
- * returns the real Maps.app values — nothing here is guessed iOS styling.
- *
- * Same-screen navigation (user 2026-12-01, "like Google Maps"): the map is a Navigation SDK NavigationView kept in
- * browse mode (nav UI off). Directions GO starts the trip on THIS map: iOS chrome hides, the SDK nav UI turns on in
- * place and the camera swings into the tilted follow view; Back turns it back into the browse map. Google-built UI only
- * (user 2026-12-01): no app-made panels/buttons; errors = system toast + back to browse.
- * The map view is never re-parented, so nothing reloads. NavigationSession (ViewModel) owns the trip.
+ * Slice 1b: the full-bleed browse surface is one NativeMapHost. NativeSlice1Map delegates camera,
+ * projection, padding, listeners and location centering to it; Compose retains the existing chrome.
+ * TODO(slice 2): pins, POI clicks and location artwork. TODO(slice 3): route lines and time labels.
+ * TODO(slice 4): map modes/styles/traffic/colour scheme and glass snapshots.
+ * TODO(slice 5): native turn-by-turn UI/session. SDK implementations remain behind explicit guards;
+ * GO reports that deferral and does not create Google navigation or hide the browse screen.
  *
  * Diagnostics: every map stage auto-uploads to the box collector via [DiagLog]
  * (namespace iosmaps-map). Status: compile-only until built; on-device UNVERIFIED.
  */
 class MainActivity : ComponentActivity() {
-    private var mapView: NavigationView? = null
+    private var mapView: NativeMapHost? = null
+    // TODO(slice 5): retained Google nav branches compile, but no NavigationView is ever created.
+    private val deferredNavigationView: NavigationView? = null
     private var mapContainer: android.widget.FrameLayout? = null
+    private var mapCallbacksCleanup: (() -> Unit)? = null
+    private var cameraRoutes = emptyList<RouteOption>()
     private var systemBarInsets = listOf(0, 0, 0, 0)
     private var appliedGuidanceInsets: List<Int>? = null
     private var guidanceFrameAt = 0L
@@ -104,7 +98,7 @@ class MainActivity : ComponentActivity() {
     private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
     private var boundsSettle: Runnable? = null
     private fun teardownNavUi() {
-        val mv = mapView ?: return
+        val mv = deferredNavigationView ?: return // TODO(slice 5): native nav teardown.
         DiagLog.post("DBG/exit teardown pending=$uiTeardownPending navigating=$navigating sdkUi=${mv.isNavigationUiEnabled}")
         if (!uiTeardownPending || navigating) return
         uiTeardownPending = false
@@ -122,10 +116,7 @@ class MainActivity : ComponentActivity() {
         if (hasFineLocation()) navSession.initialize(this)
         else navSession.permissionDenied(shouldShowRequestPermissionRationale(Manifest.permission.ACCESS_FINE_LOCATION))
     }
-    private var googleMap: GoogleMap? = null
-    private var flyoverOverlay: FlyoverTileOverlay? = null
-    /** Google base map hidden under a fully covering Flyover (remote flag HIDE_GOOGLE_BASE; main thread only). */
-    private var googleBaseHidden = false
+    private var googleMap: NativeSlice1Map? = null // temporary field name; every camera call is native
     private var mapMode by mutableStateOf(MapMode.Explore)
     private var pannedResults = false // a user pan/zoom started while search results were on the map
     private var trafficOn by mutableStateOf(false) // Map Modes panel Traffic switch
@@ -201,14 +192,11 @@ class MainActivity : ComponentActivity() {
         PlaceCollections.load(this) // collection names and stable membership IDs populate Your Guides
         bindDirectionsLocation()
         Directions.onStartNavigation = goHandler
-        MapsInitializer.initialize(applicationContext, MapsInitializer.Renderer.LATEST) { r ->
-            DiagLog.post("google renderer=$r")
-        }
-        val mv = NavigationView(this).also { mapView = it }
-        // Purpose/Invocation: one permanently owned native container handles GO/End safe-area changes with SDK UI enable.
-        // Contract: unchanged pixel margins are skipped; Compose keeps a stable full-size AndroidView modifier.
-        // Visual: browse remains full bleed, guidance has the same system-bar safe area. Verification: PSI/source,
-        // perf: frame request/layout/SDK spans; real safe-area and frame acceptance pending.
+        val mv = NativeMapHost(this).also { mapView = it }
+        val map = NativeSlice1Map(mv).also { googleMap = it }
+        map.onUserTouch = { cancelPlaceFlight("gesture") }
+        map.restoreCamera(savedInstanceState)
+        mv.attachTiles()
         val host = android.widget.FrameLayout(this).also { container ->
             mapContainer = container
             container.addView(mv, android.widget.FrameLayout.LayoutParams(-1, -1))
@@ -221,82 +209,31 @@ class MainActivity : ComponentActivity() {
         }
         mv.addOnLayoutChangeListener { _, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
             if (left != oldLeft || top != oldTop || right != oldRight || bottom != oldBottom) {
-                if (guidanceFrameAt != 0L) {
-                    DiagLog.post("perf: guidance map layout=${right - left}x${bottom - top} afterRequest=${(System.nanoTime() - guidanceFrameAt) / 1e6}ms")
-                    guidanceFrameAt = 0L
-                }
-                googleMap?.let { drawRoutes(it, viewportChanged = true); flyoverOverlay?.onCameraChanged(it) }
+                drawRoutes(map, viewportChanged = true)
             }
         }
-        // Google's layout API (must be set before onCreate): X on Google's ETA card, expandable settings sheet,
-        // volume button in the right column. See NavLayout.kt.
-        mv.setLayoutDelegate(NavLayout(
-            onRecenter = { googleMap?.followMyLocation(GoogleMap.CameraPerspective.TILTED) },
-            onExit = { endNavigation() },
-            onReport = { if (mapView?.showReportIncidentsPanel() != true) DiagLog.post("nav report panel unavailable") },
-            onAudio = { mode ->
-                val gm = when (mode) {
-                    com.google.android.libraries.navigation.Navigator.AudioGuidance.SILENT -> com.google.android.libraries.navigation.AudioGuidanceSettings.GuidanceMode.SILENT
-                    com.google.android.libraries.navigation.Navigator.AudioGuidance.VOICE_ALERTS_ONLY -> com.google.android.libraries.navigation.AudioGuidanceSettings.GuidanceMode.VOICE_ALERTS_ONLY
-                    else -> com.google.android.libraries.navigation.AudioGuidanceSettings.GuidanceMode.VOICE_ALERTS_AND_GUIDANCE
-                }
-                navSession.activeNavigator?.setAudioGuidanceSettings(com.google.android.libraries.navigation.AudioGuidanceSettings.builder().setGuidanceMode(gm).build())
-            },
-            trafficOn = { googleMap?.isTrafficEnabled == true },
-            onTraffic = { on -> googleMap?.isTrafficEnabled = on },
-            // Same state the Map Modes panel uses, so the choice carries over after the trip.
-            satelliteOn = { mapMode == MapMode.Satellite },
-            onSatellite = { on -> mapMode = if (on) MapMode.Satellite else MapMode.Explore; applyMapMode() },
-            buildingsOn = { googleMap?.isBuildingsEnabled == true },
-            onBuildings = { on -> LiveTune.buildings3d = on; googleMap?.isBuildingsEnabled = on },
-        ).also { navLayout = it })
-        // Purpose/Visual: warm the Navigator while the existing browse camera and chrome stay unchanged.
-        // Invocation: before onCreate/attachment, only while the retained trip is Idle.
-        // Contract: SDK 8.1.0 has independent pending UI and camera-follow defaults. Pending UI=false
-        // suppresses navigation chrome; overview suppresses pending follow. With no SDK route loaded,
-        // overview defers without moving the camera. GO's explicit followMyLocation leaves overview.
-        // Verification: public API + SDK branches checked; cold-start/gesture/GO frame acceptance pending.
-        mv.setNavigationUiEnabled(false) // renderNav restores active trips and enables navigation for GO
-        if (navSession.ui.value == NavigationUi.Idle) mv.showRouteOverview()
-        mv.onCreate(savedInstanceState)
-        mv.addOnNightModeChangedListener { e ->
-            lastSdkNight = e.inNightMode()
-            if (navigating && MapsAppearance.mode == AppearanceMode.Auto) MapsAppearance.navigationNight = e.inNightMode()
-            navLayout?.setNight(MapsAppearance.night)
-            DiagLog.post("nav sdk nightMode=${e.inNightMode()} appearance=${MapsAppearance.mode}")
-        }
-        mv.setRecenterButtonEnabled(false) // rounded Re-center pill in NavLayout replaces Google's square one
-        mv.getMapAsync { map ->
-            map.setOnFollowMyLocationCallback(object : GoogleMap.OnCameraFollowLocationCallback {
-                override fun onCameraStartedFollowingLocation() {
-                    // Auto-uploaded acceptance signal; never repair the camera from this callback.
-                    DiagLog.post("nav camera following started navigating=$navigating")
-                    navLayout?.setRecenterVisible(false)
-                }
-                override fun onCameraStoppedFollowingLocation() { navLayout?.setRecenterVisible(navigating) }
-            })
-            DiagLog.post("google mapReady type=${map.mapType}")
-            googleMap = map
-            map.uiSettings.isMyLocationButtonEnabled = false
-            map.setOnCameraMoveStartedListener { reason ->
+        mv.setCameraListener(object : NativeMapHost.CameraListener {
+            override fun onMoveStarted(reason: Int) {
                 mapMoving = true
-                JankTrace.state("camera", when (reason) { GoogleMap.OnCameraMoveStartedListener.REASON_GESTURE -> "gesture"; GoogleMap.OnCameraMoveStartedListener.REASON_API_ANIMATION -> "api"; else -> "dev" }) // DBG/jankstats
-                if (reason == GoogleMap.OnCameraMoveStartedListener.REASON_GESTURE) cancelPlaceFlight("gesture") // other animations: per-frame check in flyCameraTo
+                JankTrace.state("camera", when (reason) { NativeMapHost.REASON_GESTURE -> "gesture"; NativeMapHost.REASON_API_ANIMATION -> "api"; else -> "dev" }) // DBG/jankstats
+                if (reason == NativeMapHost.REASON_GESTURE) cancelPlaceFlight("gesture") // other animations: per-frame check in flyCameraTo
                 // MapChrome: a user drag while results are shown offers "Search here".
-                if (reason == GoogleMap.OnCameraMoveStartedListener.REASON_GESTURE && PlaceSearch.results.isNotEmpty()) { MapChromeState.showSearchHere = true; pannedResults = true }
-                if (reason == GoogleMap.OnCameraMoveStartedListener.REASON_GESTURE && locationState != LocationState.Off) {
+                if (reason == NativeMapHost.REASON_GESTURE && PlaceSearch.results.isNotEmpty()) { MapChromeState.showSearchHere = true; pannedResults = true }
+                if (reason == NativeMapHost.REASON_GESTURE && locationState != LocationState.Off) {
                     locationState = LocationState.Off
                     MapChromeState.showRecenter = true // MapChrome: panned away from the followed location
                     DiagLog.post("location state -> Off (user panned)")
                 }
             }
-            applyMapMode()
-            if (hasLocationPermission()) enableMyLocation()
-            if (savedInstanceState == null) startOnUser(map) // fresh launch: open on the user's last fix, not 0,0 off Africa (user 2026-12-01)
-            map.setOnCameraIdleListener {
+            override fun onMove() {
+                android.os.Trace.beginSection("iosmaps:cameraMove")
+                try { FrameTrace.accTimed("cameraMove") { publishCamera(map); trackGlass(map, mv) } }
+                finally { android.os.Trace.endSection() }
+            }
+            override fun onIdle() {
                 mapMoving = false
                 JankTrace.clear("camera") // DBG/jankstats
-                if (placeFlight != null) return@setOnCameraIdleListener // flying: skip weather/labels/glass snapshot until the last frame
+                if (placeFlight != null) return // flying: skip weather/labels/glass snapshot until the last frame
                 refreshWeather(map.cameraPosition.target); publishCamera(map)
                 // Refresh results for the new area when a pan/zoom by the user ends (user 2026-12-05 "refresh when pan").
                 // Not while a place card is open (a new search would close it). LiveTune.searchAreaAuto=false = pill only.
@@ -313,23 +250,30 @@ class MainActivity : ComponentActivity() {
                 // prefetch() skips when the ~11 m key is unchanged, so this is a no-op until the user moves.
                 if (PlaceSearch.selectedId == null) PlaceSearch.userProvider()?.let { (lat, lon) -> LookAroundState.prefetch(lat, lon) }
             }
-            // glass blur while moving: only slide/scale the last snapshot (no snapshots mid-scroll — they made scrolling jitter, user 2026-11-30)
-            map.setOnCameraMoveListener { android.os.Trace.beginSection("iosmaps:cameraMove"); try { FrameTrace.accTimed("cameraMove") { publishCamera(map); trackGlass(map, mv) } } finally { android.os.Trace.endSection() } } // DBG/frame acc
-            GlassBackdrop.onImage = { trackGlass(map, mv) }
-            wireMapChrome(map)
-            wirePlaceSearch(map)
-            // Purpose/Visual: update the Directions preview without starting warm-up in its animation.
-            // Invocation: route changes. Contract: mapLoaded schedules warm-up separately; GO reuses it.
-            // Verification: source caller review; preview/GO device frame checks pending.
-            Directions.onRoutesChanged = { drawRoutes(map) }
-            drawRoutes(map, viewportChanged = true)
-            map.setOnPolylineClickListener { pl -> (pl.tag as? Int)?.let { Directions.select(it) } }
-            map.setOnMapLoadedCallback {
-                DiagLog.post("google mapLoaded (tiles rendered)"); snapshotGlassBackdrop(map, mv)
-                mapTilesLoaded = true
-            }
-            renderNav(navSession.ui.value, force = true) // recreated mid-trip: re-enter nav on the new map
+        })
+        // TODO(slice 2/3/4/5): marker/line/POI/mode/snapshot/nav readiness belongs to later native owners.
+        // Do not fake Google's map-loaded callback from construction, layout, camera idle or tile arrival.
+        GlassBackdrop.onImage = { trackGlass(map, mv) }
+        wireMapChrome(map)
+        wirePlaceSearch(map)
+        Directions.onRoutesChanged = { drawRoutes(map) }
+        val areaOwner = PlaceSearch.areaProvider; val biasOwner = PlaceSearch.biasProvider
+        val resultsOwner = PlaceSearch.onResultsShown; val selectedOwner = PlaceSearch.onPlaceSelected
+        val clearedOwner = PlaceSearch.onCleared; val deselectedOwner = PlaceSearch.onPlaceDeselected
+        val routesOwner = Directions.onRoutesChanged; val imageOwner = GlassBackdrop.onImage
+        mapCallbacksCleanup = {
+            if (PlaceSearch.areaProvider === areaOwner) PlaceSearch.areaProvider = { null }
+            if (PlaceSearch.biasProvider === biasOwner) PlaceSearch.biasProvider = { null }
+            if (PlaceSearch.onResultsShown === resultsOwner) PlaceSearch.onResultsShown = { _, _ -> }
+            if (PlaceSearch.onPlaceSelected === selectedOwner) PlaceSearch.onPlaceSelected = {}
+            if (PlaceSearch.onCleared === clearedOwner) PlaceSearch.onCleared = {}
+            if (PlaceSearch.onPlaceDeselected === deselectedOwner) PlaceSearch.onPlaceDeselected = {}
+            if (Directions.onRoutesChanged === routesOwner) Directions.onRoutesChanged = {}
+            if (GlassBackdrop.onImage === imageOwner) GlassBackdrop.onImage = {}
         }
+        drawRoutes(map, viewportChanged = true)
+        if (hasLocationPermission()) enableMyLocation()
+        if (savedInstanceState == null) startOnUser(map)
         lifecycleScope.launch { repeatOnLifecycle(Lifecycle.State.STARTED) { navSession.ui.collect { renderNav(it) } } }
         // Purpose/Invocation: mapLoaded permits warm-up only after a continuous interaction-free browse interval.
         // Contract: collectLatest cancels the quiet window for search/IME/drag/fling/camera/lifecycle changes;
@@ -337,7 +281,7 @@ class MainActivity : ComponentActivity() {
         // Visual: same browse UI and motion. Verification: PSI/caller review; perf: acquisition/ready spans await phone use.
         lifecycleScope.launch { repeatOnLifecycle(Lifecycle.State.RESUMED) {
             snapshotFlow { mapTilesLoaded && browseIdle && !mapMoving && !navigating }.collectLatest { idle ->
-                if (idle) {
+                if (idle && Slice1Deferred.navigation) { // TODO(slice 5): no Google Navigator warm-up.
                     kotlinx.coroutines.delay(LiveTune.navPrewarmIdleMs.coerceAtLeast(0L))
                     if (!isFinishing && !isDestroyed && browseIdle && !mapMoving && !navigating) navSession.prewarm()
                 }
@@ -346,7 +290,8 @@ class MainActivity : ComponentActivity() {
         lifecycleScope.launch { repeatOnLifecycle(Lifecycle.State.STARTED) {
             snapshotFlow { MapsAppearance.mode to MapsAppearance.systemNight }.collect { applyAppearance() }
         } }
-        if (navSession.initializing) navSession.initialize(this, replacePendingInitialization = true) // terms dialog needs the new host
+        // TODO(slice 5): restore native trip UI after the native navigation host is exposed.
+        if (Slice1Deferred.navigation && navSession.initializing) navSession.initialize(this, replacePendingInitialization = true)
         setContent {
             androidx.compose.material3.MaterialTheme(colorScheme = if (MapsAppearance.night)
                 androidx.compose.material3.darkColorScheme() else androidx.compose.material3.lightColorScheme()) {
@@ -354,28 +299,7 @@ class MainActivity : ComponentActivity() {
             Box(Modifier.fillMaxSize()) {
             // While navigating, Google's NavigationView (no inset handling of its own) is kept inside the system-bar safe area so the turn card is not under the status bar and the ETA footer is not under the navigation bar.
             AndroidView(factory = { host }, modifier = Modifier.fillMaxSize().dbgMeasure("mapView").dbgDraw("mapView"))
-            // Purpose/Visual: translucent magenta 30 m camera-sync test marker above the satellite map.
-            // Invocation: one retained native surface after NavigationView; publishCamera supplies every move.
-            // Contract: same insets as the map, no touch handling, GL thread follows Activity lifecycle.
-            // Verification: source review only; compile and on-device placement UNVERIFIED.
-            // Gate (user 2026-12-01): the overlay surface exists ONLY while Satellite + 3D button are on; otherwise it is
-            // not created at all, so nothing sits over the Google map. Removed from composition -> view detached, ref cleared.
-            val flyoverOn = mapMode == MapMode.Satellite && MapChromeState.buildings
-            // user 2026-12-02 "the disk cache should clear when flyover off": only on a real on -> off switch while the app
-            // runs (not on app close), the Flyover disk caches are deleted in the background.
-            val flyoverWasOn = remember { booleanArrayOf(false) }
-            androidx.compose.runtime.LaunchedEffect(flyoverOn) {
-                if (!flyoverOn && flyoverWasOn[0]) FlyoverTileOverlay.clearDiskCache(applicationContext)
-                flyoverWasOn[0] = flyoverOn
-            }
-            if (flyoverOn) {
-                DisposableEffect(Unit) { onDispose { flyoverOverlay = null; if (googleBaseHidden) { googleBaseHidden = false; applyMapMode() } } }
-                AndroidView(factory = { ctx -> FlyoverTileOverlay(ctx).also { ov ->
-                    flyoverOverlay = ov
-                    ov.onBaseCover = { hide -> googleBaseHidden = hide; applyMapMode() }   // remote flag HIDE_GOOGLE_BASE (FlyoverRules)
-                    googleMap?.let(ov::onCameraChanged) } },
-                    modifier = Modifier.fillMaxSize().then(if (navigating) Modifier.windowInsetsPadding(WindowInsets.systemBars) else Modifier))
-            }
+            // TODO(slice 4): native renderer owns Flyover; the old Google overlay and cache-clear path are removed.
             run { // MainScreen stays composed + measured during a trip, only UNPLACED (not drawn, not touchable): End no longer rebuilds it (trace 2026-12-01: 172 ms frame)
             val dbgBorn = remember { System.nanoTime() } // DBG/frame
             val dbgOnce = remember { booleanArrayOf(false) } // DBG/frame
@@ -427,13 +351,75 @@ class MainActivity : ComponentActivity() {
         DiagLog.post("mainScreen set")
     }
 
+    /** TODO(slice 5): preserve SDK-only setup until the native navigation UI/session bridge replaces it.
+     * Not invoked by slice 1b; no NavigationView instance is constructed. */
+    @Suppress("unused")
+    private fun wireDeferredGoogleNavigation(mv: NavigationView, savedInstanceState: Bundle?) {
+        if (!Slice1Deferred.navigation) return
+        // Google's layout API (must be set before onCreate): X on Google's ETA card, expandable settings sheet,
+        // volume button in the right column. See NavLayout.kt.
+        mv.setLayoutDelegate(NavLayout(
+            onRecenter = { googleMap?.deferredGoogleMap?.followMyLocation(GoogleMap.CameraPerspective.TILTED) },
+            onExit = { endNavigation() },
+            onReport = { if (mv.showReportIncidentsPanel() != true) DiagLog.post("nav report panel unavailable") },
+            onAudio = { mode ->
+                val gm = when (mode) {
+                    com.google.android.libraries.navigation.Navigator.AudioGuidance.SILENT -> com.google.android.libraries.navigation.AudioGuidanceSettings.GuidanceMode.SILENT
+                    com.google.android.libraries.navigation.Navigator.AudioGuidance.VOICE_ALERTS_ONLY -> com.google.android.libraries.navigation.AudioGuidanceSettings.GuidanceMode.VOICE_ALERTS_ONLY
+                    else -> com.google.android.libraries.navigation.AudioGuidanceSettings.GuidanceMode.VOICE_ALERTS_AND_GUIDANCE
+                }
+                navSession.activeNavigator?.setAudioGuidanceSettings(com.google.android.libraries.navigation.AudioGuidanceSettings.builder().setGuidanceMode(gm).build())
+            },
+            trafficOn = { googleMap?.deferredGoogleMap?.isTrafficEnabled == true },
+            onTraffic = { on -> googleMap?.deferredGoogleMap?.isTrafficEnabled = on },
+            // Same state the Map Modes panel uses, so the choice carries over after the trip.
+            satelliteOn = { mapMode == MapMode.Satellite },
+            onSatellite = { on -> mapMode = if (on) MapMode.Satellite else MapMode.Explore; applyMapMode() },
+            buildingsOn = { googleMap?.deferredGoogleMap?.isBuildingsEnabled == true },
+            onBuildings = { on -> LiveTune.buildings3d = on; googleMap?.deferredGoogleMap?.isBuildingsEnabled = on },
+        ).also { navLayout = it })
+        // Purpose/Visual: warm the Navigator while the existing browse camera and chrome stay unchanged.
+        // Invocation: before onCreate/attachment, only while the retained trip is Idle.
+        // Contract: SDK 8.1.0 has independent pending UI and camera-follow defaults. Pending UI=false
+        // suppresses navigation chrome; overview suppresses pending follow. With no SDK route loaded,
+        // overview defers without moving the camera. GO's explicit followMyLocation leaves overview.
+        // Verification: public API + SDK branches checked; cold-start/gesture/GO frame acceptance pending.
+        mv.setNavigationUiEnabled(false) // renderNav restores active trips and enables navigation for GO
+        if (navSession.ui.value == NavigationUi.Idle) mv.showRouteOverview()
+        mv.onCreate(savedInstanceState)
+        mv.addOnNightModeChangedListener { e ->
+            lastSdkNight = e.inNightMode()
+            if (navigating && MapsAppearance.mode == AppearanceMode.Auto) MapsAppearance.navigationNight = e.inNightMode()
+            navLayout?.setNight(MapsAppearance.night)
+            DiagLog.post("nav sdk nightMode=${e.inNightMode()} appearance=${MapsAppearance.mode}")
+        }
+        mv.setRecenterButtonEnabled(false) // rounded Re-center pill in NavLayout replaces Google's square one
+        mv.getMapAsync { map ->
+            map.setOnFollowMyLocationCallback(object : GoogleMap.OnCameraFollowLocationCallback {
+                override fun onCameraStartedFollowingLocation() {
+                    // Auto-uploaded acceptance signal; never repair the camera from this callback.
+                    DiagLog.post("nav camera following started navigating=$navigating")
+                    navLayout?.setRecenterVisible(false)
+                }
+                override fun onCameraStoppedFollowingLocation() { navLayout?.setRecenterVisible(navigating) }
+            })
+            map.uiSettings.isMyLocationButtonEnabled = false
+            // TODO(slice 3): route-line hit selection awaits a native preview-line owner.
+            map.setOnPolylineClickListener { pl -> (pl.tag as? Int)?.let { Directions.select(it) } }
+            // TODO(slice 4/5): preserve rendered-ready semantics; never substitute camera idle.
+            map.setOnMapLoadedCallback {
+                DiagLog.post("google mapLoaded (tiles rendered)")
+                googleMap?.let { snapshotGlassBackdrop(it, mv) }
+                mapTilesLoaded = true
+            }
+        }
+    }
+
     /** Map Modes → Google map stand-in: Satellite = hybrid imagery, Driving = traffic layer, others = normal. */
     private fun applyMapMode() {
-        val map = googleMap ?: return
+        val map = googleMap?.deferredGoogleMap ?: run { applyAppearance(); return } // TODO(slice 4): native modes/styles/traffic.
         // Labels switch: Satellite → hybrid (labels) or plain satellite; other modes hide labels with a map style.
-        // googleBaseHidden (user 2026-12-02): Flyover covers the whole screen and the box flag HIDE_GOOGLE_BASE is on ->
-        // no Google base tiles at all under it (FlyoverTileOverlay.updateBaseCover decides and logs why).
-        map.mapType = when { mapMode != MapMode.Satellite -> GoogleMap.MAP_TYPE_NORMAL; googleBaseHidden -> GoogleMap.MAP_TYPE_NONE
+        map.mapType = when { mapMode != MapMode.Satellite -> GoogleMap.MAP_TYPE_NORMAL
             labelsOn -> GoogleMap.MAP_TYPE_HYBRID; else -> GoogleMap.MAP_TYPE_SATELLITE }
         // Map style = labels-off rule only. Buildings are NOT styled: landscape.man_made is "buildings and other
         // structures" (Android style reference), so hiding/recolouring it also erased crosswalks, sidewalks and urban
@@ -460,7 +446,7 @@ class MainActivity : ComponentActivity() {
     private fun applyAppearance() {
         val mode = MapsAppearance.mode
         if (!navigating || mode != AppearanceMode.Auto) MapsAppearance.navigationNight = null
-        if (!navigating) googleMap?.setMapColorScheme(when (mode) {
+        if (!navigating) googleMap?.deferredGoogleMap?.setMapColorScheme(when (mode) {
             AppearanceMode.Night -> com.google.android.gms.maps.model.MapColorScheme.DARK
             AppearanceMode.Day -> com.google.android.gms.maps.model.MapColorScheme.LIGHT
             AppearanceMode.Auto -> com.google.android.gms.maps.model.MapColorScheme.FOLLOW_SYSTEM
@@ -470,7 +456,7 @@ class MainActivity : ComponentActivity() {
             navNight.start()
         } else {
             navNight.stop()
-            val mv = mapView
+            val mv = deferredNavigationView // TODO(slice 5): native force-night integration.
             if (mode != AppearanceMode.Auto || mv?.isNavigationUiEnabled == false) {
                 navNight.resetAfterTeardown = false
                 mv?.setForceNightMode(when (mode) {
@@ -500,7 +486,7 @@ class MainActivity : ComponentActivity() {
         val a = placeFlight ?: return
         placeFlight = null; a.cancel(); JankTrace.clear("flight"); DiagLog.post("camera flight cancel why=$why")
     }
-    private fun flyCameraTo(map: GoogleMap, dest: LatLng, z1: Float, label: String) {
+    private fun flyCameraTo(map: NativeSlice1Map, dest: LatLng, z1: Float, label: String) {
         cancelPlaceFlight("new fly")
         val start = map.cameraPosition
         val d = FloatArray(1); android.location.Location.distanceBetween(start.target.latitude, start.target.longitude, dest.latitude, dest.longitude, d)
@@ -595,7 +581,7 @@ class MainActivity : ComponentActivity() {
                     val ids = favs.map { it.id }.toSet()
                     shown.keys.filter { it !in ids }.forEach { shown.remove(it)?.remove() }
                     favs.filter { it.id !in shown }.forEach { p ->
-                        map.addMarker(MarkerOptions().position(LatLng(p.lat, p.lon)).anchor(0.5f, 0.5f).icon(icon)
+                        map.addMarker(MarkerOptions().position(LatLng(p.lat, p.lon).toGoogle()).anchor(0.5f, 0.5f).icon(icon)
                             .zIndex(-1f).title(p.name))?.let { m -> m.tag = p; shown[p.id] = m }
                     }
                     DiagLog.post("favourite stars shown=${shown.size}")
@@ -617,7 +603,7 @@ class MainActivity : ComponentActivity() {
                 snapshotFlow { HomeWorkPlaces.home to HomeWorkPlaces.work }.collect { (home, work) ->
                     shown.forEach { it.remove() }; shown.clear()
                     listOfNotNull(home?.let { "home" to it }, work?.let { "work" to it }).forEach { (slot, p) ->
-                        map.addMarker(MarkerOptions().position(LatLng(p.lat, p.lon)).anchor(0.5f, 0.5f).icon(homeWorkIcon(slot))
+                        map.addMarker(MarkerOptions().position(LatLng(p.lat, p.lon).toGoogle()).anchor(0.5f, 0.5f).icon(homeWorkIcon(slot))
                             .zIndex(-0.5f).title(if (slot == "home") "Home" else "Work"))?.let { m -> m.tag = p; shown += m }
                     }
                     DiagLog.post("home/work markers shown=${shown.size}")
@@ -664,18 +650,20 @@ class MainActivity : ComponentActivity() {
      * Contract: filter stale marked results, add only PlaceSearch.markedPlace; search dismissal never owns it.
      * Long-press drops/moves only in browse mode, leaving Directions/navigation input ownership intact.
      * Visual: persistent red marked pin, tappable to reopen its card. Verification: source/PSI; device gestures pending. */
-    private fun wirePlaceSearch(map: GoogleMap) {
+    private fun wirePlaceSearch(map: NativeSlice1Map) {
         resultPinMotion?.close()
-        val pins = ResultPinMotion(map, resources.displayMetrics.density, resources).also { resultPinMotion = it }
+        // TODO(slice 2): do not create descriptors, workers or Google markers on the native-only host.
+        val pins = map.deferredGoogleMap?.let { ResultPinMotion(it, resources.displayMetrics.density, resources) }.also { resultPinMotion = it }
         val dismissedPinIds = mutableSetOf<String>()
         fun showPins(places: List<PlaceResult> = PlaceSearch.results.toList(), onPublished: () -> Unit = {}) {
-            pins.show(places.filterNot { isMarkedId(it.id) || it.id in dismissedPinIds } + listOfNotNull(PlaceSearch.markedPlace), onPublished)
+            if (pins == null) onPublished() // TODO(slice 2): results still publish and fly without a marker renderer.
+            else pins.show(places.filterNot { isMarkedId(it.id) || it.id in dismissedPinIds } + listOfNotNull(PlaceSearch.markedPlace), onPublished)
         }
         val refreshMarkedPins: () -> Unit = { showPins() }
         markedPinsChanged = refreshMarkedPins
         PlaceSearch.onMarkedChanged = refreshMarkedPins
         PlaceSearch.areaProvider = {
-            map.projection.visibleRegion.latLngBounds.let { b -> doubleArrayOf(b.southwest.latitude, b.southwest.longitude, b.northeast.latitude, b.northeast.longitude) }
+            map.projection.visibleRegion.latLngBounds?.let { b -> doubleArrayOf(b.southwest.latitude, b.southwest.longitude, b.northeast.latitude, b.northeast.longitude) }
         }
         PlaceSearch.biasProvider = {
             map.cameraPosition.target.takeUnless { it.latitude == 0.0 && it.longitude == 0.0 }?.let { it.latitude to it.longitude }
@@ -687,7 +675,7 @@ class MainActivity : ComponentActivity() {
         }
         PlaceSearch.onResultsShown = { places, flyCamera ->
             dismissedPinIds.clear()
-            showPins(places) { DiagLog.post("search pins=${pins.markers.size}") }
+            showPins(places) { DiagLog.post("search pins=${pins?.markers?.size ?: 0}") }
             if (flyCamera) when (places.size) {
                 0 -> Unit
                 1 -> flyCameraTo(map, LatLng(places[0].lat, places[0].lon), 16f, "result")
@@ -699,14 +687,14 @@ class MainActivity : ComponentActivity() {
         }
         PlaceSearch.onPlaceSelected = { p ->
             dismissedPinIds -= p.id
-            showPins { pins.markers.firstOrNull { (it.tag as? PlaceResult)?.id == p.id }?.showInfoWindow() }
+            showPins { pins?.markers?.firstOrNull { (it.tag as? PlaceResult)?.id == p.id }?.showInfoWindow() }
             val from = map.cameraPosition.target; val d = FloatArray(1); android.location.Location.distanceBetween(from.latitude, from.longitude, p.lat, p.lon, d)
             DiagLog.post("camera fly select dist=${(d[0] / 1000).toInt()}km ms=${LiveTune.placeFlyMs} pad=$appliedMapPadding") // padding changes during the fly are logged by DBG/jank setPadding
             FrameTrace.start(window, "placefly", 2500) // DBG/frame
             flyCameraTo(map, LatLng(p.lat, p.lon), 16f, "select")
             if (locationState != LocationState.Off) locationState = LocationState.Off
         }
-        map.setOnMarkerClickListener { marker ->
+        map.deferredGoogleMap?.setOnMarkerClickListener { marker -> // TODO(slice 2/3): native marker/route-label hits.
             val routeTag = marker.tag as? RouteLabelTag
             if (routeTag != null) {
                 val index = Directions.routes.indexOfFirst { it === routeTag.route }
@@ -722,15 +710,16 @@ class MainActivity : ComponentActivity() {
             }
         }
         // Tap a place on the map → its place card. Only the ID crosses over, so a future engine plugs in here.
-        map.setOnPoiClickListener { poi -> DiagLog.post("map poi tap"); PlaceSearch.openPlaceId(poi.placeId) }
+        map.deferredGoogleMap?.setOnPoiClickListener { poi -> // TODO(slice 2): native POI identities.
+            DiagLog.post("map poi tap"); PlaceSearch.openPlaceId(poi.placeId) }
         map.setOnMapLongClickListener { position ->
             if (LiveTune.markMyLocation && !navigating && Directions.place == null) {
                 PlaceSearch.markLocation(this, position.latitude, position.longitude)
             }
         }
         showPins() // retained mark/results must also reappear after Activity/map recreation
-        wireFavouriteMarkers(map)
-        wireHomeWorkMarkers(map)
+        // TODO(slice 2): retain marker implementations, invoke only once a native equivalent exists.
+        map.deferredGoogleMap?.let { wireFavouriteMarkers(it); wireHomeWorkMarkers(it) }
     }
 
     /**
@@ -747,7 +736,7 @@ class MainActivity : ComponentActivity() {
      * Each route also owns cached selected/normal time-label icons and one marker; replacement/close removes all.
      * Verification: SDK setter/projection contracts and syntax review; real selection/close/camera tests pending.
      */
-    private fun drawRoutes(map: GoogleMap, viewportChanged: Boolean = false) {
+    private fun drawRoutes(map: NativeSlice1Map, viewportChanged: Boolean = false) {
         val d = resources.displayMetrics.density
         // Purpose/Invocation: retain unchanged native previews across refetch and GO/End, hidden while the SDK owns guidance.
         // Contract: points + displayed duration match visuals; metadata/tokens and marker tags always use the new RouteOption.
@@ -762,8 +751,12 @@ class MainActivity : ComponentActivity() {
             return
         }
         val rs = if (Directions.place == null) emptyList() else Directions.routes.toList()
-        val replaced = routesHidden || rs.size != routeLines.size || rs.indices.any { rs[it] !== routeLines[it].route }
-        if (replaced) {
+        val replaced = routesHidden || rs.size != cameraRoutes.size || rs.indices.any { rs[it] !== cameraRoutes[it] }
+        cameraRoutes = rs
+        val renderingMap = map.deferredGoogleMap // TODO(slice 3): retained SDK drawing is disabled.
+        if (replaced) routeFitPending = rs.isNotEmpty()
+        if (renderingMap == null) routesHidden = false // TODO(slice 3): camera identity survives stale-route hiding without visual handles.
+        if (renderingMap != null && replaced) {
             routeMotion.clear() // invalidate old camera/animator callbacks before removing native objects
             routeFitPending = rs.isNotEmpty()
             val unused = routeLines.toMutableList()
@@ -784,8 +777,8 @@ class MainActivity : ComponentActivity() {
                     return@forEachIndexed
                 }
                 val points = r.geometry.points
-                val casing = map.addPolyline(PolylineOptions().addAll(points).width(LiveTune.routeCasingDp * d).color(0xFF004DE9.toInt()).zIndex(2f).visible(false).startCap(com.google.android.gms.maps.model.RoundCap()).endCap(com.google.android.gms.maps.model.RoundCap()).jointType(com.google.android.gms.maps.model.JointType.ROUND))
-                val stroke = map.addPolyline(PolylineOptions().addAll(points).width(LiveTune.routeStrokeDp * d).color(0xFF9CC9F5.toInt()).clickable(true).zIndex(1f).startCap(com.google.android.gms.maps.model.RoundCap()).endCap(com.google.android.gms.maps.model.RoundCap()).jointType(com.google.android.gms.maps.model.JointType.ROUND)).also { it.tag = i }
+                val casing = renderingMap.addPolyline(PolylineOptions().addAll(points.map { it.toGoogle() }).width(LiveTune.routeCasingDp * d).color(0xFF004DE9.toInt()).zIndex(2f).visible(false).startCap(com.google.android.gms.maps.model.RoundCap()).endCap(com.google.android.gms.maps.model.RoundCap()).jointType(com.google.android.gms.maps.model.JointType.ROUND))
+                val stroke = renderingMap.addPolyline(PolylineOptions().addAll(points.map { it.toGoogle() }).width(LiveTune.routeStrokeDp * d).color(0xFF9CC9F5.toInt()).clickable(true).zIndex(1f).startCap(com.google.android.gms.maps.model.RoundCap()).endCap(com.google.android.gms.maps.model.RoundCap()).jointType(com.google.android.gms.maps.model.JointType.ROUND)).also { it.tag = i }
                 routeLines += RouteVisual(r, points, casing, stroke, text)
             }
             unused.forEach { it.casing.remove(); it.stroke.remove(); it.label?.remove() }
@@ -817,15 +810,16 @@ class MainActivity : ComponentActivity() {
         routeLines.getOrNull(styledRoute)?.let {
             it.casing.isVisible = false; it.stroke.color = 0xFF9CC9F5.toInt(); it.stroke.zIndex = 1f
         }
-        val visual = routeLines[selected]
-        visual.casing.isVisible = true; visual.stroke.color = 0xFF00A1FE.toInt(); visual.stroke.zIndex = 3f
-        routeMotion.refreshColors()
+        routeLines.getOrNull(selected)?.let { visual -> // TODO(slice 3): native stroke/casing styling.
+            visual.casing.isVisible = true; visual.stroke.color = 0xFF00A1FE.toInt(); visual.stroke.zIndex = 3f
+            routeMotion.refreshColors()
+        }
         styledRoute = selected
-        val pts = visual.points
+        val pts = rs[selected].geometry.points
         if (pts.isEmpty()) return
         val projection = if (!routeFitPending) map.projection else null
         val visible = projection != null && pts.all {
-            val p = projection.toScreenLocation(it)
+            val p = projection.toScreenLocation(it) ?: return@all false
             p.x >= side && p.x <= mv.width - side && p.y >= top && p.y <= mv.height - bottom
         }
         if (!visible && exitFitActive) {
@@ -882,7 +876,7 @@ class MainActivity : ComponentActivity() {
      * centre, never an assumed route midpoint. If no complete label fits, hide that label until the next placement.
      * Marker tags retain route identity; taps use existing Directions.select and never trigger route recomputation.
      * Verification: source projection/lifetime review; real pan/zoom/overlap and tap acceptance pending. */
-    private fun updateRouteLabels(map: GoogleMap) {
+    private fun updateRouteLabels(map: NativeSlice1Map) {
         val mv = mapView ?: return
         val panel = directionsPanelBounds
         val padding = appliedMapPadding
@@ -901,7 +895,7 @@ class MainActivity : ComponentActivity() {
         val gap = 6 * resources.displayMetrics.density
         val occupied = mutableListOf<Rect>()
         val projection = map.projection
-        val onScreen = projection.visibleRegion.latLngBounds // cheap bounds test before the per-point projection
+        val onScreen = projection.visibleRegion.latLngBounds // nullable before layout; TODO(slice 3): labels guarded below.
         val order = routeLines.indices.sortedBy { if (it == Directions.selected) 0 else 1 }
         for (index in order) {
             val visual = routeLines[index]
@@ -912,8 +906,8 @@ class MainActivity : ComponentActivity() {
             var bounds: Rect? = null
             var best = Float.POSITIVE_INFINITY
             for (point in visual.points) {
-                if (!onScreen.contains(point)) continue
-                val screen = projection.toScreenLocation(point)
+                if (onScreen != null && !onScreen.contains(point)) continue
+                val screen = projection.toScreenLocation(point) ?: continue
                 val l = screen.x - halfWidth; val r = screen.x + halfWidth
                 val t = screen.y - halfHeight; val b = screen.y + halfHeight
                 if (l < left || r > right || t < top || b > bottom) continue
@@ -924,11 +918,11 @@ class MainActivity : ComponentActivity() {
             }
             if (anchor == null || bounds == null) { visual.label?.isVisible = false; continue }
             occupied.add(bounds)
-            val marker = visual.label ?: map.addMarker(MarkerOptions().position(anchor).anchor(0.5f, 0.5f)
+            val marker = visual.label ?: map.deferredGoogleMap?.addMarker(MarkerOptions().position(anchor.toGoogle()).anchor(0.5f, 0.5f)
                 .icon(icon.image).title("${durationText(visual.route.seconds)} route"))?.also {
                     it.tag = RouteLabelTag(visual.route); visual.label = it
                 } ?: continue
-            marker.position = anchor; marker.isVisible = true; marker.alpha = routeMotion.labelAlpha; marker.zIndex = if (selected) 11f else 10f
+            marker.position = anchor.toGoogle(); marker.isVisible = true; marker.alpha = routeMotion.labelAlpha; marker.zIndex = if (selected) 11f else 10f
             if (visual.labelSelected != selected) { marker.setIcon(icon.image); visual.labelSelected = selected }
         }
     }
@@ -948,7 +942,7 @@ class MainActivity : ComponentActivity() {
     /** Purpose: avoid redundant SDK padding work. Invocation: measured Directions viewport and home restoration.
      * Contract: cache all four applied pixel values; changing viewport still independently checks route visibility.
      * Verification: source call-site review; actual SDK camera/logo placement and resize acceptance pending. */
-    private fun applyMapPadding(map: GoogleMap, left: Int, top: Int, right: Int, bottom: Int) {
+    private fun applyMapPadding(map: NativeSlice1Map, left: Int, top: Int, right: Int, bottom: Int) {
         val next = listOf(left, top, right, bottom)
         if (navigating && next.any { it != 0 }) return // browse callbacks cannot compete with the guidance viewport
         if (next == appliedMapPadding) return
@@ -957,12 +951,13 @@ class MainActivity : ComponentActivity() {
     }
 
     /** Glass blur: snapshot the settled map and hand it to GlassBackdrop with the map view's window origin. */
-    private fun snapshotGlassBackdrop(map: GoogleMap, mv: View) {
+    private fun snapshotGlassBackdrop(map: NativeSlice1Map, mv: View) {
+        val snapshotMap = map.deferredGoogleMap ?: return // TODO(slice 4): NativeMapHost has no bitmap snapshot API.
         if (!ChromeGlass.mapBlur) return // [C1] blur disabled: no map snapshots are taken at all
         if (GlassBackdrop.snapshotInFlight) return // back-to-back while moving, never stacked
         GlassBackdrop.snapshotInFlight = true
         val cam = map.cameraPosition
-        map.snapshot { bmp ->
+        snapshotMap.snapshot { bmp ->
             if (bmp == null) { GlassBackdrop.snapshotInFlight = false; DiagLog.post("glass backdrop snapshot null"); return@snapshot }
             val loc = IntArray(2); mv.getLocationInWindow(loc)
             GlassBackdrop.update(bmp, androidx.compose.ui.geometry.Offset(loc[0].toFloat(), loc[1].toFloat()), cam.target, cam.zoom)
@@ -970,10 +965,10 @@ class MainActivity : ComponentActivity() {
     }
 
     /** Glass blur during moves: slide/scale the last blurred snapshot so it stays under the right part of the map. */
-    private fun trackGlass(map: GoogleMap, mv: View) {
+    private fun trackGlass(map: NativeSlice1Map, mv: View) {
         if (!ChromeGlass.mapBlur) return // [C1] blur disabled: no per-frame projection work while the camera moves
         val t = GlassBackdrop.snapTarget ?: return
-        val p = map.projection.toScreenLocation(t)
+        val p = map.projection.toScreenLocation(t) ?: return
         GlassBackdrop.setTransform(
             androidx.compose.ui.geometry.Offset(p.x - mv.width / 2f, p.y - mv.height / 2f),
             Math.pow(2.0, (map.cameraPosition.zoom - GlassBackdrop.snapZoom).toDouble()).toFloat(),
@@ -982,11 +977,10 @@ class MainActivity : ComponentActivity() {
 
     /** Purpose: copy the camera to Compose and the Flyover test surface on every map move/idle.
      * Invocation: existing GoogleMap camera listeners and map setup. Contract: map projection stays on
-     * the UI thread; FlyoverOverlayView receives only projected immutable geometry on its GL thread.
+     * the UI thread; NativeMapHost owns native renderer camera publication.
      * Verification: source review only; compile and on-device camera pinning UNVERIFIED. */
-    private fun publishCamera(map: GoogleMap) {
+    private fun publishCamera(map: NativeSlice1Map) {
         val p = map.cameraPosition
-        flyoverOverlay?.onCameraChanged(map)
         if (p.zoom != MapChromeState.zoom) MapChromeState.zoomTick++
         MapChromeState.bearing = p.bearing; MapChromeState.tilt = p.tilt; MapChromeState.zoom = p.zoom; MapChromeState.latitude = p.target.latitude; MapChromeState.longitude = p.target.longitude
     }
@@ -994,22 +988,23 @@ class MainActivity : ComponentActivity() {
     /** MapChrome taps: original 2D/3D button switches the building layer off/on; compass/recenter unchanged.
      * The transferred middle-button action uses the current map without changing its camera or style.
      * Verification: staged source checks; on-device button behavior remains unverified. */
-    private fun wireMapChrome(map: GoogleMap) {
+    private fun wireMapChrome(map: NativeSlice1Map) {
         MapChromeState.onCompassTap = {
             map.animateCamera(CameraUpdateFactory.newCameraPosition(CameraPosition.Builder(map.cameraPosition).bearing(0f).build()))
         }
         // 2D/3D (user 2026-11-30, Google Maps screenshots): buildings stay flat footprints (raised blocks only if the
         // setting LiveTune.buildings3d says so); the button only tilts the camera. MapChromeState.buildings now
         // means "3D view on" (label shows "2D" while tilted). Tilt / min zoom / anim length: LiveTune.kt (in-app, no server).
-        map.isBuildingsEnabled = LiveTune.buildings3d; MapChromeState.buildings = false // start flat (2D) so the button reads "3D"
+        map.deferredGoogleMap?.isBuildingsEnabled = LiveTune.buildings3d; MapChromeState.buildings = false // TODO(slice 4): native raised buildings.
+        // // start flat (2D) so the button reads "3D"
         applyMapMode()
         MapChromeState.onPitchTap = {
             googleMap?.let { map ->
                 val goTo3D = !MapChromeState.buildings
                 applyPitch(map, goTo3D)
                 MapChromeState.buildings = goTo3D
-                LiveTune.buildings3d = goTo3D; map.isBuildingsEnabled = goTo3D // 3D also = raised buildings (same as nav "Show raised buildings", user 2026-12-01)
-                DiagLog.post("pitch tap -> 3D=$goTo3D tilt=${map.cameraPosition.tilt} zoom=${map.cameraPosition.zoom} buildings=${map.isBuildingsEnabled}")
+                LiveTune.buildings3d = goTo3D; map.deferredGoogleMap?.isBuildingsEnabled = goTo3D // TODO(slice 4): native building layer. // 3D also = raised buildings (same as nav "Show raised buildings", user 2026-12-01)
+                DiagLog.post("pitch tap -> 3D=$goTo3D tilt=${map.cameraPosition.tilt} zoom=${map.cameraPosition.zoom} buildings=${map.deferredGoogleMap?.isBuildingsEnabled}")
             }
         }
         MapChromeState.onRecenterTap = ::onLocationTap
@@ -1027,8 +1022,8 @@ class MainActivity : ComponentActivity() {
 
     /** 2D/3D camera: 3D = tilt LiveTune.pitchTiltDeg (and zoom in to LiveTune.pitchMinZoom if set and further out),
      *  2D = tilt 0. Animated over LiveTune.pitchAnimMs (0 = jump). Building layer follows LiveTune.buildings3d. */
-    private fun applyPitch(map: GoogleMap, to3D: Boolean) {
-        map.isBuildingsEnabled = LiveTune.buildings3d
+    private fun applyPitch(map: NativeSlice1Map, to3D: Boolean) {
+        map.deferredGoogleMap?.isBuildingsEnabled = LiveTune.buildings3d // TODO(slice 4): camera pitch is slice 1; buildings are later.
         val cur = map.cameraPosition
         val b = CameraPosition.Builder(cur).tilt(if (to3D) LiveTune.pitchTiltDeg else 0f)
         if (to3D && LiveTune.pitchMinZoom > 0f && cur.zoom < LiveTune.pitchMinZoom) b.zoom(LiveTune.pitchMinZoom)
@@ -1112,6 +1107,10 @@ class MainActivity : ComponentActivity() {
     /** Purpose: Directions GO -> turn-by-turn on this same map (no new screen). One trip at a time.
      * Verification: compile only; device run pending. */
     private fun startNavigation(request: NavigationRequest) {
+        if (!Slice1Deferred.navigation) { // TODO(slice 5): NativeMapHost native trip/UI bridge.
+            Toast.makeText(this, "Turn-by-turn navigation returns in slice 5", Toast.LENGTH_LONG).show()
+            return
+        }
         DiagLog.post("DBG/nav startNavigation fine=${hasFineLocation()} navigating=$navigating ui=${navSession.ui.value.javaClass.simpleName} mapReady=${googleMap != null}")
         if (isFinishing || isDestroyed) return
         if (!navSession.bindRequest(request)) { DiagLog.post("nav go ignored: trip already active"); return }
@@ -1143,7 +1142,7 @@ class MainActivity : ComponentActivity() {
             if (on || MapsAppearance.mode != AppearanceMode.Auto) return
             val sm = getSystemService(android.hardware.SensorManager::class.java)
             val s = sm?.getDefaultSensor(android.hardware.Sensor.TYPE_LIGHT)
-            if (s == null) { DiagLog.post("nav night: no light sensor -> AUTO"); mapView?.setForceNightMode(com.google.android.libraries.navigation.ForceNightMode.AUTO); return }
+            if (s == null) { DiagLog.post("nav night: no light sensor -> AUTO"); deferredNavigationView?.setForceNightMode(com.google.android.libraries.navigation.ForceNightMode.AUTO); return }
             on = true; night = null; pending = null
             sm.registerListener(this, s, android.hardware.SensorManager.SENSOR_DELAY_NORMAL)
             DiagLog.post("nav night: light sensor on (${s.name})")
@@ -1169,7 +1168,7 @@ class MainActivity : ComponentActivity() {
             night = want; pending = null
             MapsAppearance.navigationNight = want
             navLayout?.setNight(want)
-            mapView?.setForceNightMode(if (want) com.google.android.libraries.navigation.ForceNightMode.FORCE_NIGHT else com.google.android.libraries.navigation.ForceNightMode.FORCE_DAY)
+            deferredNavigationView?.setForceNightMode(if (want) com.google.android.libraries.navigation.ForceNightMode.FORCE_NIGHT else com.google.android.libraries.navigation.ForceNightMode.FORCE_DAY)
             DiagLog.post("nav night: lux=$lux -> ${if (want) "NIGHT" else "DAY"}")
         }
         override fun onAccuracyChanged(s: android.hardware.Sensor?, a: Int) = Unit
@@ -1243,12 +1242,12 @@ class MainActivity : ComponentActivity() {
      * Verification: NavigationView/GoogleMap API contracts read 2026-12-01 + compile; on-device look UNVERIFIED.
      */
     private fun renderNav(state: NavigationUi, force: Boolean = false) {
-        DiagLog.post("DBG/nav renderNav state=${state.javaClass.simpleName} prev=${navUi.javaClass.simpleName} force=$force mapReady=${googleMap != null} sdkUiNow=${mapView?.isNavigationUiEnabled}")
+        DiagLog.post("DBG/nav renderNav state=${state.javaClass.simpleName} prev=${navUi.javaClass.simpleName} force=$force mapReady=${googleMap != null} sdkUiNow=${deferredNavigationView?.isNavigationUiEnabled}")
         val changed = force || state != navUi
         navUi = state
         navigating = state != NavigationUi.Idle
         applyAppearance() // manual profile preference or existing Auto light-sensor behavior
-        val mv = mapView ?: return
+        val mv = deferredNavigationView ?: return // TODO(slice 5): native navigation UI.
         // Smoothness (frame trace 2026-12-01): the SDK turns its own nav UI ON when the navigator connects (during Loading).
         // Forcing it OFF for Loading and back ON at Guiding rebuilt Google's whole nav UI right as the camera tilted
         // (5 frames of 31-72 ms at +482..+625 ms). Keep it on for the whole trip so it is built while the route loads.
@@ -1279,7 +1278,7 @@ class MainActivity : ComponentActivity() {
         if (!changed) return
         DiagLog.post("nav render ${state.javaClass.simpleName} sdkUi=$sdkUi")
         when (state) {
-            NavigationUi.Guiding -> { FrameTrace.timed("followMyLocation(TILTED)") { map.followMyLocation(GoogleMap.CameraPerspective.TILTED) } } // DBG/frame
+            NavigationUi.Guiding -> { FrameTrace.timed("followMyLocation(TILTED)") { map.deferredGoogleMap?.followMyLocation(GoogleMap.CameraPerspective.TILTED) } } // DBG/frame
             is NavigationUi.Loading -> drawRoutes(map) // removes app-drawn Directions lines
             is NavigationUi.Error -> Unit
             NavigationUi.Idle -> Unit
@@ -1314,7 +1313,7 @@ class MainActivity : ComponentActivity() {
 
     @SuppressLint("MissingPermission") // only called after hasLocationPermission()
     private fun enableMyLocation() {
-        googleMap?.isMyLocationEnabled = true
+        googleMap?.deferredGoogleMap?.isMyLocationEnabled = true // TODO(slice 2): native browse dot/accuracy layer.
     }
 
     /** Centres on the newest last-known fix; if none, asks for one current fix (API 30+). */
@@ -1339,7 +1338,7 @@ class MainActivity : ComponentActivity() {
      * Invocation: getMapAsync on a fresh start only (recreation keeps MapView's own saved camera).
      * Contract: instant moveCamera to the newest last-known fix; no fix -> the existing centerOnUser one-shot fix. */
     @SuppressLint("MissingPermission") // permission checked first
-    private fun startOnUser(map: GoogleMap) {
+    private fun startOnUser(map: NativeSlice1Map) {
         if (!hasLocationPermission()) { DiagLog.post("start camera: no location permission (stays at default)"); return }
         val lm = getSystemService(LocationManager::class.java)
         val last = lm.getProviders(true).mapNotNull { lm.getLastKnownLocation(it) }.maxByOrNull { it.time }
@@ -1359,21 +1358,21 @@ class MainActivity : ComponentActivity() {
         MapChromeState.showRecenter = false
     }
 
-    override fun onStart() { super.onStart(); userPositionCache.start(); mapView?.onStart() }
+    override fun onStart() { super.onStart(); userPositionCache.start() }
     // Purpose/Contract: Settings may pause without stopping in multi-window; explicitly reseed on return.
     // Invocation: onResume after the user-selected Settings action. Verification: runtime return path pending.
     override fun onResume() {
-        super.onResume(); mapView?.onResume(); flyoverOverlay?.onResume(); applyAppearance()
+        super.onResume(); mapView?.onResume(); applyAppearance()
         window.decorView.post { PerfHint.start(window) } // ADPF CPU hint (PerfHint.kt), after attach so RenderThread exists
         if (returningFromLocationSettings) {
             returningFromLocationSettings = false
             userPositionCache.refreshPermission()
         }
     }
-    override fun onPause() { PerfHint.stop(); navNight.stop(); flyoverOverlay?.onPause(); mapView?.onPause(); super.onPause() }
+    override fun onPause() { PerfHint.stop(); navNight.stop(); cancelPlaceFlight("pause"); googleMap?.pause(); super.onPause() }
     // [C3/B02] Stop invalidates pending seeds and unregisters passive delivery; a destroyed activity cannot
     // retain its global provider callback. Identity check preserves a newer activity's registration.
-    override fun onStop() { routeMotion.finish(); userPositionCache.stop(); mapView?.onStop(); super.onStop(); DiagLog.spill() } // spill: unsent log lines -> outbox
+    override fun onStop() { routeMotion.finish(); userPositionCache.stop(); super.onStop(); DiagLog.spill() } // spill: unsent log lines -> outbox
     override fun onDestroy() {
         routeMotion.clear()
         // [C4/B03] Invalidate replies before tearing down the UI, including already queued worker results.
@@ -1387,13 +1386,16 @@ class MainActivity : ComponentActivity() {
         if (PlaceSearch.onMarkedChanged === markedPinsChanged) PlaceSearch.onMarkedChanged = {}
         markedPinsChanged = null
         resultPinMotion?.close(); resultPinMotion = null
-        flyoverOverlay = null
-        mapView?.onDestroy(); mapView = null; mapContainer = null; super.onDestroy()
+        cancelPlaceFlight("destroy")
+        boundsSettle?.let { mainHandler.removeCallbacks(it) }; boundsSettle = null
+        mapCallbacksCleanup?.invoke(); mapCallbacksCleanup = null
+        googleMap?.close(); googleMap = null
+        mapView = null; mapContainer = null; super.onDestroy()
     }
-    // NavigationView has no onLowMemory; its documented hooks are onTrimMemory (after onPause) and onConfigurationChanged.
-    override fun onTrimMemory(level: Int) { super.onTrimMemory(level); mapView?.onTrimMemory(level) }
-    override fun onConfigurationChanged(newConfig: Configuration) { super.onConfigurationChanged(newConfig); mapView?.onConfigurationChanged(newConfig); MapsAppearance.configurationChanged(newConfig); applyAppearance() }
-    override fun onSaveInstanceState(outState: Bundle) { super.onSaveInstanceState(outState); mapView?.onSaveInstanceState(outState) }
+    // NativeMapHost has no SDK memory-forwarding hook; renderer owns its internal resources.
+    override fun onTrimMemory(level: Int) { super.onTrimMemory(level) }
+    override fun onConfigurationChanged(newConfig: Configuration) { super.onConfigurationChanged(newConfig); MapsAppearance.configurationChanged(newConfig); applyAppearance() }
+    override fun onSaveInstanceState(outState: Bundle) { super.onSaveInstanceState(outState); googleMap?.saveCamera(outState) }
 }
 
 /** Map style that hides every label (Map Modes "Labels" off, non-satellite modes). */

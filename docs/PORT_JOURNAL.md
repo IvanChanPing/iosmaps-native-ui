@@ -10,6 +10,13 @@
   (b) build the repo starting from iosmaps-rea (the UI app) and swap its map host to the native renderer;
   (c) model the layer's behaviour on REA findings of iOS Maps/VectorKit (use the running retained REA sessions, never one-shot), NOT on Google Map API semantics.
   ORDER: 1 copy iosmaps-rea app -> 2 add renderer-core (green commit) -> 3 remove Nav SDK + wire native nav -> 4 map layer from REA (last) -> 5 build, secret scan, push.
+- 2026-12-07 ~16:20 SLICE 1b APPLIED: Codex Sol 6.1 wrote an exact-snippet plan (/tmp/inu-codex2/plan.md, 109 edits, 2 new
+  files: Slice1MapTypes.kt local LatLng/LatLngBounds/CameraPosition + CameraUpdate commands; NativeSlice1Map.kt camera
+  adapter over NativeMapHost with once-only finish/cancel, layout-deferred requests, null GoogleMap seam for later slices).
+  Applied by /tmp/inu-scripts/apply_plan.py (in-memory replay, each OLD unique, abort on mismatch) - all 103 edits + 6
+  deletions clean. Reviewed by me: both new files, NativeMapHost touch hook (#104-106), lifecycle-runtime-compose 2.11.0
+  VERIFIED on Google Maven. 30 TODO(slice N) markers. Keys/box address scans clean. NEXT: read CI; then slice 2 (pins via
+  NavGlLayer markers).
 - 2026-12-07 ~15:45 CI 47837617424 (7dbc572) GREEN: NativeMapHost compiles in :map.
   USER: "a lot of that work was already done in the native app, right?" -> DECISION: maximise reuse of the native app's own
   pieces; slices 2-3 draw pins/preview routes through NavGlLayer DrawList / NavMapOverlay (not new renderers), slice 5 =

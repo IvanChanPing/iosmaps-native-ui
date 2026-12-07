@@ -38,6 +38,7 @@ import com.google.android.libraries.navigation.layoutcustomization.StyleValues
  *      Sound (same cycle), Show traffic on map (on/off). Drag down / tap -> collapses.
  * Status: compile-only; on-device look UNVERIFIED. Google marks this API experimental (pre-GA).
  */
+// TODO(slice 5): retained SDK delegate; slice 1b never creates a NavigationView or installs this delegate.
 class NavLayout(
     private val onExit: () -> Unit,
     private val onReport: () -> Unit,

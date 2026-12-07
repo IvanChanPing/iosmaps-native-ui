@@ -53,6 +53,8 @@ android {
 }
 
 dependencies {
+    implementation(project(":map")) // Slice 1b: the retained browse map is the native renderer.
+    implementation("androidx.lifecycle:lifecycle-runtime-compose:2.11.0") // RefinePage lifecycle owner; API 23+/compile 37+.
     // Align compile/runtime Compose APIs for the selectable Native Compose blur renderer.
     implementation(platform("androidx.compose:compose-bom:2026.11.01"))
     // Haze 2.2.0 (Apache-2.0): backdrop blur for the place card's see-through pinned header (iOS, user 2026-12-05).

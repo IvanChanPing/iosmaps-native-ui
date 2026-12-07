@@ -1,5 +1,7 @@
 # Changelog
 
+- 2026-12-07 UTC — The app now draws its map with the native iOS-tile map instead of Google's. Moving, zooming, fitting results and the camera buttons go through the new map layer. Pins, route lines, map styles and turn-by-turn are switched off for now and come back in the next steps. The old Google-based Flyover layer is gone (the native map has its own Flyover).
+
 - 2026-12-07 UTC — New repo iosmaps-native-ui: the iOSMapsREA app's screens (newest version incl. station Departures and unfinished header/blur work) plus the native iOS-tile map from iosmaps-native-test (9c90543) as a separate map module. Installs as its own app next to the original. Still shows Google's map for now; the native map is wired in next. Logging is off in public builds.
 
 - 2026-12-07 UTC — Source only (not built yet): train and subway stations now show iOS-style Departures on their place card (one box per line with its coloured badge, "Downtown to … Now, 6 min" with a live signal, or "Service resumes …"), plus who provides the times. Tapping a departure opens the line with its upcoming trains (On-time / Delays) and any service alerts; the alerts open a full Advisories list.

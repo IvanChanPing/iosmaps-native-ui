@@ -38,7 +38,7 @@ object GlassBackdrop {
     /** True once a picture exists (kept true while the camera moves). */
     var shown by mutableStateOf(false); private set
     /** Camera the current [image] was taken at (centre + zoom), re-projected by MainActivity on every move. */
-    var snapTarget: com.google.android.gms.maps.model.LatLng? = null; private set
+    var snapTarget: LatLng? = null; private set
     var snapZoom = 0f; private set
     /** Where the snapshot's centre now sits relative to the map centre (px), and the zoom scale since the snapshot. */
     var shift by mutableStateOf(Offset.Zero); private set
@@ -53,7 +53,7 @@ object GlassBackdrop {
     fun setTransform(s: Offset, k: Float) { shift = s; zoomScale = k }
 
     /** Called with a fresh GoogleMap.snapshot() bitmap, the map view's window origin and the camera it shows. */
-    fun update(snapshot: Bitmap, origin: Offset, target: com.google.android.gms.maps.model.LatLng, zoom: Float) {
+    fun update(snapshot: Bitmap, origin: Offset, target: LatLng, zoom: Float) {
         val g = ++gen
         thread(name = "GlassBlur") {
             val t0 = System.currentTimeMillis()

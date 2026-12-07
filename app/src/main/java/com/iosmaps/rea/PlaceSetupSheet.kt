@@ -64,11 +64,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.viewinterop.AndroidView
-import com.google.android.gms.maps.GoogleMap
-import com.google.android.gms.maps.GoogleMapOptions
-import com.google.android.gms.maps.MapView
-import com.google.android.gms.maps.model.CameraPosition
-import com.google.android.gms.maps.model.LatLng
+import com.iosmaps.renderer.demo.NativeMapHost
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
@@ -328,9 +324,20 @@ private fun RefinePage(place: PlaceResult, slot: String, onClose: () -> Unit, on
     var moved by remember { mutableStateOf(false) }
     var target by remember { mutableStateOf(place.lat to place.lon) }
     var mode by remember { mutableStateOf(0) }
-    var gmap by remember { mutableStateOf<GoogleMap?>(null) }
-    val holder = remember { arrayOfNulls<MapView>(1) }
-    DisposableEffect(Unit) { onDispose { holder[0]?.run { onPause(); onStop(); onDestroy() }; holder[0] = null } }
+    var gmap by remember { mutableStateOf<NativeSlice1Map?>(null) }
+    val holder = remember { arrayOfNulls<NativeMapHost>(1) }
+    val owner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    DisposableEffect(owner) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            when (event) {
+                androidx.lifecycle.Lifecycle.Event.ON_RESUME -> holder[0]?.onResume()
+                androidx.lifecycle.Lifecycle.Event.ON_PAUSE -> gmap?.pause()
+                else -> Unit
+            }
+        }
+        owner.lifecycle.addObserver(observer)
+        onDispose { owner.lifecycle.removeObserver(observer); gmap?.pause(); gmap?.close(); gmap = null; holder[0] = null }
+    }
     Column(Modifier.fillMaxSize()) {
         SheetHeader(if (slot == "work") "Refine Work Location" else "Refine Home Location", onClose, { onDone(target.first, target.second) }, doneEnabled = moved)
         // refineHintBar — grey strip with the instruction text
@@ -338,16 +345,19 @@ private fun RefinePage(place: PlaceResult, slot: String, onClose: () -> Unit, on
             style = TextStyle(fontFamily = MapsTypography.family, fontSize = 16.sp, color = Verified_secondaryGray, textAlign = TextAlign.Center))
         Box(Modifier.weight(1f).fillMaxWidth()) {
             AndroidView(factory = { c ->
-                MapView(c, GoogleMapOptions().camera(CameraPosition.fromLatLngZoom(LatLng(place.lat, place.lon), 18f))).also { mv ->
-                    holder[0] = mv; mv.onCreate(null); mv.onStart(); mv.onResume()
-                    mv.getMapAsync { m ->
-                        gmap = m
-                        m.uiSettings.isMapToolbarEnabled = false; m.uiSettings.isCompassEnabled = false
-                        m.setOnCameraMoveStartedListener { r ->
-                            if (r == GoogleMap.OnCameraMoveStartedListener.REASON_GESTURE && !moved) { moved = true; DiagLog.post("places refine moved") }
+                NativeMapHost(c).also { mv ->
+                    holder[0] = mv
+                    val m = NativeSlice1Map(mv); gmap = m
+                    mv.attachTiles()
+                    m.moveCamera(Slice1CameraUpdates.newLatLngZoom(LatLng(place.lat, place.lon), 18f))
+                    mv.setCameraListener(object : NativeMapHost.CameraListener {
+                        override fun onMoveStarted(reason: Int) {
+                            if (reason == NativeMapHost.REASON_GESTURE && !moved) { moved = true; DiagLog.post("places refine moved") }
                         }
-                        m.setOnCameraIdleListener { m.cameraPosition.target.let { t -> target = t.latitude to t.longitude } }
-                    }
+                        override fun onMove() = Unit
+                        override fun onIdle() { m.cameraPosition.target.let { target = it.latitude to it.longitude } }
+                    })
+                    if (owner.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) mv.onResume()
                 }
             }, modifier = Modifier.fillMaxSize())
             // refineCentrePin — cyan/brown balloon: white-ringed glyph circle, small white tail, dot on the map centre
@@ -363,7 +373,7 @@ private fun RefinePage(place: PlaceResult, slot: String, onClose: () -> Unit, on
                         .background(if (i == mode) Color(0x1F000000) else Color.Transparent)
                         .clickable(role = Role.Tab) {
                             mode = i
-                            gmap?.apply { mapType = if (i == 2) GoogleMap.MAP_TYPE_HYBRID else GoogleMap.MAP_TYPE_NORMAL; isTrafficEnabled = i == 3 }
+                            // TODO(slice 4): refine modes/traffic; preserve selected segment until native mode integration.
                         }.padding(vertical = 9.dp),
                         style = TextStyle(fontFamily = MapsTypography.family, fontSize = 16.sp, fontWeight = if (i == mode) FontWeight.SemiBold else FontWeight.Normal,
                             color = MapsAppearance.foreground, textAlign = TextAlign.Center))

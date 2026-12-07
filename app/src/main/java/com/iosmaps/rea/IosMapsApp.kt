@@ -40,7 +40,7 @@ class IosMapsApp : Application() {
                 resource { put(stringKey("service.name"), "iosmaps-rea"); put(stringKey("app.build"), BuildConfig.VERSION_NAME) }
             }
         }.onFailure { android.util.Log.e("IosMapsApp", "OTel init failed", it) }.getOrNull()
-        // Once per app open, own thread: box-updatable Flyover format rules (see FlyoverRules). Never blocks startup.
+        // Once per app open: refresh the canonical :map FlyoverRules; :app no longer owns duplicate classes.
         com.iosmaps.rea.flyover.FlyoverRules.refreshOnce(filesDir) { android.util.Log.i("FlyoverRules", it) }   // status also rides on every "manifest ok" tile-log line
     }
 }

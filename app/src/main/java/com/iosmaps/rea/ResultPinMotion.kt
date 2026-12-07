@@ -31,6 +31,7 @@ import kotlin.math.roundToInt
  * not proof of native iOS 26 motion. Shared quantized bitmap frames avoid per-pin/per-frame raster allocation.
  * Verification: source review and syntax checks; Android build, performance and real UI acceptance pending.
  */
+// TODO(slice 2): retained SDK pin renderer; MainActivity never constructs it for NativeSlice1Map.
 internal class ResultPinMotion(private val map: GoogleMap, private val density: Float, private val res: android.content.res.Resources) {
     private class Entry(val marker: Marker) {
         var small = false // true = unselected small category marker, false = selected balloon

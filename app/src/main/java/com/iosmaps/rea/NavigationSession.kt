@@ -122,6 +122,7 @@ internal class NavigationSession(application: Application) : AndroidViewModel(ap
      * Stale ready callbacks release resources only if no session owns the SDK singleton.
      * Verification: SDK callback and owner paths reviewed; terms-dialog recreation pending. */
     fun initialize(activity: Activity, replacePendingInitialization: Boolean = false) {
+        if (!Slice1Deferred.navigation) return // TODO(slice 5): native navigation owns acquisition/routing.
         DiagLog.post("DBG/nav initialize closing=$closing cleared=$cleared finishing=${activity.isFinishing} busy=$busy initializing=$initializing replace=$replacePendingInitialization fine=${hasFineLocation()} owner=${if (owner === this) "this" else if (owner == null) "null" else "other"} hasNav=${navigator != null}")
         if (closing || cleared || activity.isFinishing || activity.isDestroyed ||
             (busy && !(replacePendingInitialization && initializing))) { DiagLog.post("DBG/nav initialize -> early return (gate)"); return }
@@ -173,6 +174,7 @@ internal class NavigationSession(application: Application) : AndroidViewModel(ap
      * Visual: no Loading, navigation chrome, route or camera operation is published by warm-up.
      * Verification: singleton/API and callback ownership reviewed; device latency/visual acceptance pending. */
     fun prewarm() {
+        if (!Slice1Deferred.navigation) return // TODO(slice 5): native navigation owns acquisition/routing.
         if (prewarmed || closing || cleared || busy || request != null || navigator != null || (owner != null && owner !== this)) return
         val app = getApplication<Application>()
         val terms = NavigationApi.areTermsAccepted(app)
@@ -234,6 +236,7 @@ internal class NavigationSession(application: Application) : AndroidViewModel(ap
      * Ordered stops include coordinate-based Your Location rows; absent/invalid coordinates cannot be skipped.
      * Verification: SDK8.1 token/options signatures and primary docs; SDK/network acceptance pending. */
     fun route() {
+        if (!Slice1Deferred.navigation) return // TODO(slice 5): native navigation owns acquisition/routing.
         DiagLog.post("DBG/nav route entry closing=$closing cleared=$cleared busy=$busy ownerIsThis=${owner === this} hasNav=${navigator != null} skipToken=$skipToken mode=${request?.mode?.name} tokenLen=${request?.routeToken?.length ?: 0} placeId=${request?.placeId != null} env=${dbgEnv()}")
         if (closing || cleared || busy) { DiagLog.post("DBG/nav route -> early return (gate)"); return }
         val nav = navigator

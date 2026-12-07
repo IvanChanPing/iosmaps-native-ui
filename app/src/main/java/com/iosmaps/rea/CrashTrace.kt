@@ -17,7 +17,7 @@ import kotlin.concurrent.thread
  * upload (max 2.5 s), then hands off to the previous handler so the system crash behaviour is unchanged.
  */
 internal object CrashTrace {
-    /** True when this app died from a native crash in the last 10 min: FlyoverTileOverlay then keeps HW_SURFACE off. */
+    /** Recent native crash record. TODO(slice 4): native renderer crash gating; the obsolete overlay consumer is removed. */
     @Volatile var surfaceBlocked = false
 
     private val installed = AtomicBoolean(false)

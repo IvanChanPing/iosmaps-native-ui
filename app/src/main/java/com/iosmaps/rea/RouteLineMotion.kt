@@ -3,7 +3,6 @@ package com.iosmaps.rea
 import android.animation.ValueAnimator
 import android.location.Location
 import android.view.animation.LinearInterpolator
-import com.google.android.gms.maps.model.LatLng
 import com.google.android.gms.maps.model.Polyline
 
 /** Purpose/Invocation: Routes worker prepares immutable reveal geometry before publishing RouteOption.
@@ -141,8 +140,9 @@ internal class RouteLineMotion(private val labelsChanged: (Float) -> Unit) {
                 }
             }
             // Codex list #2: a hidden casing (alternative routes) is not re-sent every frame; the final full set still is.
-            if (progress >= 1f || track.casing.isVisible) track.casing.points = visible
-            track.stroke.points = visible
+            val sdkPoints = visible.map { it.toGoogle() } // TODO(slice 3): remove with Google Track handles.
+            if (progress >= 1f || track.casing.isVisible) track.casing.points = sdkPoints
+            track.stroke.points = sdkPoints
         }
     }
 }
