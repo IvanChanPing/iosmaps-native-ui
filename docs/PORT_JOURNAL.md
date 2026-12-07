@@ -31,7 +31,12 @@
   ResultPinMotion now takes NativeSlice1Map and uses NativeMarkerLayer.Marker + Bitmap caches (immutable copies);
   favourites + Home/Work markers wired again; marker click via NativeSlice1Map.setOnMarkerClickListener (host discards the
   Boolean; no Google default camera-jump/info-window). Still guarded: route time labels (slice 3), POI taps, browse
-  my-location dot. Reviewed by me (full diff). NEXT: CI result for the slice 2b commit; then slice 3 (route lines + labels).
+  my-location dot. Reviewed by me (full diff). Committed 79d60f2; CI run 47855630610 = SUCCESS (compiles; not run on a device). NEXT: slice 3 (route lines + labels).
+- 2026-12-07 ~15:50 SLICE 3a (map side): NativeMarkerLayer gains Polyline (setPoints per reveal frame, ARGB colour, px width,
+  round caps/joins, zIndex+insertion order, visible, clickable, tag, remove); every polyline draws BELOW every marker
+  (Google semantics); host.addPolyline + setPolylineClickListener; tap order = marker, then clickable polyline (half width
+  + touch slop, topmost), then map tap. Slice 3b (app): Codex plan /tmp/inu-codex4/plan.md -> RouteLineMotion Track +
+  drawRoutes + selection + polyline click + route time labels on native markers.
   NEXT: then slice 2 (pins via
   NavGlLayer markers).
 - 2026-12-07 ~15:45 CI 47837617424 (7dbc572) GREEN: NativeMapHost compiles in :map.

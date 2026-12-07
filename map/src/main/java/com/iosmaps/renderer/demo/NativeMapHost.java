@@ -72,6 +72,7 @@ public final class NativeMapHost extends FrameLayout {
     private final NavMapOverlay overlay;
     private final NativeMarkerLayer markers;
     private NativeMarkerLayer.MarkerClickListener markerClickListener;
+    private NativeMarkerLayer.PolylineClickListener polylineClickListener;
     private final float density;
     private final GestureDetector tapDetector;
     private TileStore tiles;
@@ -104,6 +105,13 @@ public final class NativeMapHost extends FrameLayout {
                 if (hit != null) {
                     DiagLog.log("host marker tap title=" + hit.getTitle());
                     if (markerClickListener != null) markerClickListener.onMarkerClick(hit);
+                    return true;
+                }
+                // Slice 3a: then the topmost clickable route line (Google OnPolylineClick), still never also a map tap.
+                NativeMarkerLayer.Polyline line = markers.hitPolyline(e.getX(), e.getY());
+                if (line != null) {
+                    DiagLog.log("host polyline tap tag=" + line.getTag());
+                    if (polylineClickListener != null) polylineClickListener.onPolylineClick(line);
                     return true;
                 }
                 if (tapListener != null) tapListener.onTap(e.getX(), e.getY());
@@ -139,6 +147,9 @@ public final class NativeMapHost extends FrameLayout {
     /** Slice 2: browse markers (NativeMarkerLayer). Marker taps go here first; a hit never reaches the tap listener. */
     public NativeMarkerLayer.Marker addMarker(double lat, double lng, android.graphics.Bitmap icon) { return markers.addMarker(lat, lng, icon); }
     public void setMarkerClickListener(NativeMarkerLayer.MarkerClickListener l) { markerClickListener = l; }
+    /** Slice 3a: route polylines ({lat, lng} points), drawn below every marker; clickable lines hit after markers. */
+    public NativeMarkerLayer.Polyline addPolyline(java.util.List<double[]> points) { return markers.addPolyline(points); }
+    public void setPolylineClickListener(NativeMarkerLayer.PolylineClickListener l) { polylineClickListener = l; }
     /** Slice 1: cancel app-owned camera drivers on finger-down, including within a moving interval.
      * Dispatch observation only; native gestures/NavMapOverlay keep their existing listener ownership. */
     public void setUserTouchListener(Runnable l) { userTouchListener = l; }

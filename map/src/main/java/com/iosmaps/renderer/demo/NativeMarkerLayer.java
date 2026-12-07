@@ -4,6 +4,7 @@ import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Paint;
+import android.graphics.Path;
 import android.graphics.RectF;
 import android.view.View;
 
@@ -82,6 +83,110 @@ public final class NativeMarkerLayer extends View {
     }
 
     private final NativeMapView map;
+    /**
+     * Slice 3a (2026-12-07): app-owned route polyline (Directions preview casing + stroke). Same reason as markers for
+     * living here instead of NavGlLayer. Contract (Google Polyline semantics the app relies on): geometry replaced per
+     * reveal frame via setPoints; colour ARGB; width in screen pixels; round caps and joins; zIndex then insertion
+     * order; all polylines draw BELOW all markers (Google draws markers above other overlays); invisible lines are
+     * neither drawn nor hit. Points behind the camera/horizon break the path rather than joining across.
+     */
+    public interface PolylineClickListener { void onPolylineClick(Polyline line); }
+
+    public static final class Polyline {
+        private final NativeMarkerLayer layer;
+        private final long seq;
+        private double[] ll = new double[0];   // lat0,lng0,lat1,lng1,...
+        private int color = 0xFF000000;
+        private float width = 10f, zIndex;
+        private boolean visible = true, clickable, removed;
+        private Object tag;
+
+        private Polyline(NativeMarkerLayer layer, long seq) { this.layer = layer; this.seq = seq; }
+        /** Copies the points; {lat, lng} pairs. */
+        public void setPoints(List<double[]> points) {
+            double[] next = new double[points.size() * 2];
+            for (int i = 0; i < points.size(); i++) { double[] p = points.get(i); next[2 * i] = p[0]; next[2 * i + 1] = p[1]; }
+            ll = next; layer.changed(false);
+        }
+        public int getPointCount() { return ll.length / 2; }
+        public int getColor() { return color; }
+        public void setColor(int argb) { color = argb; layer.changed(false); }
+        public float getWidth() { return width; }
+        public void setWidth(float px) { width = px; layer.changed(false); }
+        public float getZIndex() { return zIndex; }
+        public void setZIndex(float z) { zIndex = z; layer.changed(true); }
+        public boolean isVisible() { return visible; }
+        public void setVisible(boolean v) { visible = v; layer.changed(false); }
+        public boolean isClickable() { return clickable; }
+        public void setClickable(boolean c) { clickable = c; }
+        public Object getTag() { return tag; }
+        public void setTag(Object t) { tag = t; }
+        public boolean isRemoved() { return removed; }
+        public void remove() {
+            if (removed) return;
+            removed = true; layer.polylines.remove(this); layer.changed(false);
+        }
+    }
+
+    private final List<Polyline> polylines = new ArrayList<>();
+    private final Path path = new Path();
+    private final Paint stroke = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private static final Comparator<Polyline> LINE_ORDER = (a, b) -> {
+        int z = Float.compare(a.zIndex, b.zIndex);
+        return z != 0 ? z : Long.compare(a.seq, b.seq);
+    };
+
+    public Polyline addPolyline(List<double[]> points) {
+        Polyline p = new Polyline(this, nextSeq++);
+        p.setPoints(points);
+        polylines.add(p);
+        changed(true);
+        return p;
+    }
+
+    private void drawPolylines(Canvas c) {
+        if (polylines.isEmpty()) return;
+        Collections.sort(polylines, LINE_ORDER);
+        for (Polyline l : polylines) {
+            if (!l.visible || l.ll.length < 4 || (l.color >>> 24) == 0 || !(l.width > 0f)) continue;
+            path.rewind();
+            boolean open = false;
+            for (int i = 0; i < l.ll.length; i += 2) {
+                if (!map.latLngToScreen(l.ll[i], l.ll[i + 1], xy) || !Float.isFinite(xy[0]) || !Float.isFinite(xy[1])) { open = false; continue; }
+                if (open) path.lineTo(xy[0], xy[1]); else { path.moveTo(xy[0], xy[1]); open = true; }
+            }
+            stroke.setColor(l.color); stroke.setStrokeWidth(l.width);
+            c.drawPath(path, stroke);
+        }
+    }
+
+    /** Topmost visible clickable polyline within half its width plus the touch slop of (x, y), or null. */
+    Polyline hitPolyline(float x, float y) {
+        if (polylines.isEmpty()) return null;
+        Collections.sort(polylines, LINE_ORDER);
+        float slop = android.view.ViewConfiguration.get(getContext()).getScaledTouchSlop();
+        for (int k = polylines.size() - 1; k >= 0; k--) {
+            Polyline l = polylines.get(k);
+            if (!l.visible || !l.clickable || l.ll.length < 4) continue;
+            double tol = l.width / 2f + slop, best = Double.POSITIVE_INFINITY;
+            float px = 0, py = 0; boolean have = false;
+            for (int i = 0; i < l.ll.length; i += 2) {
+                if (!map.latLngToScreen(l.ll[i], l.ll[i + 1], xy)) { have = false; continue; }
+                if (have) best = Math.min(best, segmentDistance(x, y, px, py, xy[0], xy[1]));
+                px = xy[0]; py = xy[1]; have = true;
+            }
+            if (best <= tol) return l;
+        }
+        return null;
+    }
+
+    private static double segmentDistance(float x, float y, float ax, float ay, float bx, float by) {
+        double dx = bx - ax, dy = by - ay, len = dx * dx + dy * dy;
+        double t = len == 0 ? 0 : Math.max(0, Math.min(1, ((x - ax) * dx + (y - ay) * dy) / len));
+        double cx = ax + t * dx - x, cy = ay + t * dy - y;
+        return Math.sqrt(cx * cx + cy * cy);
+    }
+
     private final List<Marker> markers = new ArrayList<>();
     private final Paint paint = new Paint(Paint.FILTER_BITMAP_FLAG | Paint.ANTI_ALIAS_FLAG);
     private final RectF dst = new RectF();
@@ -97,6 +202,7 @@ public final class NativeMarkerLayer extends View {
         super(context);
         this.map = map;
         setWillNotDraw(false);
+        stroke.setStyle(Paint.Style.STROKE); stroke.setStrokeCap(Paint.Cap.ROUND); stroke.setStrokeJoin(Paint.Join.ROUND);
     }
 
     /** Adds a visible, opaque marker anchored at the bottom centre (Google MarkerOptions defaults). */
@@ -115,6 +221,7 @@ public final class NativeMarkerLayer extends View {
     void onCamera() { postInvalidateOnAnimation(); }
 
     @Override protected void onDraw(Canvas c) {
+        drawPolylines(c);   // slice 3a: every polyline below every marker
         if (markers.isEmpty()) return;
         if (sortDirty) { Collections.sort(markers, ORDER); sortDirty = false; }
         for (Marker m : markers) {
