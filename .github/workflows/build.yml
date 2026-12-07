@@ -1,8 +1,8 @@
 # Purpose: build the UI app (:app) and the native map library (:map) on GitHub (the box is RAM-limited).
 # Invocation: every push and manual dispatch. Public builds: diagnostics off (IOSMAPS_DIAG_HOST empty).
 # Toolchain copied from IvanChanPing/iosmaps-native-test build-native-test-apk.yml (Java 21, platform 37.1, NDK 28.2, CMake 3.22.1).
-# Signing: CI uses the runner's fresh debug key for now, so each build installs fresh (no update-over) until a
-# persistent keystore secret is added.
+# Signing: one fixed key (secret INU_DEBUG_KEYSTORE_BASE64 -> $RUNNER_TEMP, path in INU_DEBUG_KEYSTORE_FILE),
+# so every build installs over the last one.
 name: Build
 
 on:
@@ -33,6 +33,14 @@ jobs:
           set -euo pipefail
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
             "platforms;android-37.1" "build-tools;36.0.0" "cmake;3.22.1" "ndk;28.2.13676358"
+      - name: Restore fixed signing key
+        env:
+          KEYSTORE_B64: ${{ secrets.INU_DEBUG_KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          test -n "$KEYSTORE_B64" || { echo "INU_DEBUG_KEYSTORE_BASE64 secret missing"; exit 1; }
+          echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/inu-debug.keystore"
+          echo "INU_DEBUG_KEYSTORE_FILE=$RUNNER_TEMP/inu-debug.keystore" >> "$GITHUB_ENV"
       - name: Build
         env:
           IOSMAPS_DIAG_HOST: ${{ inputs.diagnostics && secrets.IOSMAPS_DIAG_HOST || '' }}
