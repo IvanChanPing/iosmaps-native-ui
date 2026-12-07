@@ -10,6 +10,18 @@
   (b) build the repo starting from iosmaps-rea (the UI app) and swap its map host to the native renderer;
   (c) model the layer's behaviour on REA findings of iOS Maps/VectorKit (use the running retained REA sessions, never one-shot), NOT on Google Map API semantics.
   ORDER: 1 copy iosmaps-rea app -> 2 add renderer-core (green commit) -> 3 remove Nav SDK + wire native nav -> 4 map layer from REA (last) -> 5 build, secret scan, push.
+- 2026-12-07 ~13:45 USER: "Native app has flyover" -> DECISION: Flyover comes from the native renderer only. Step 3 deletes
+  rea's Google-map Flyover: app/.../FlyoverTileOverlay.kt, FlyoverOverlayView.kt and app/.../rea/flyover/ (4 files; this also
+  removes the duplicate-class clash with :map). Users today: MainActivity.kt, CrashTrace.kt, IosMapsApp.kt (grep 13:45).
+  Native Flyover = NativeMapView mode switch (upstream MapActivity buttons Map/3D/Flyover/Satellite, LiveFlyover.kt) -> wire
+  the UI's map-mode tiles to that. IosMapsApp's FlyoverRules.refreshOnce stays (resolves to :map's copy, which the native
+  renderer reads in MapActivity:137).
+- 2026-12-07 ~13:40 CI run 47825707140 (4cb2b06) FAILED at configuration: ClassCastException at map/build.gradle.kts:33
+  (`sourceSets.getByName("main"){}` typed as OLD com.android.build.gradle.api.AndroidLibrarySourceSet; AGP 9.2 container
+  holds com.android.build.api.dsl.AndroidLibrarySourceSet — VERIFIED via javap on gradle-api-9.2.0.jar). FIX 22b8cfa:
+  extensions.configure<com.android.build.api.dsl.LibraryExtension>{ sourceSets.named("main"){ java+kotlin+assets srcDir,
+  manifest.srcFile } } (kotlin set needed: built-in Kotlin compiles .kt only from it — developer.android.com/build/
+  migrate-to-built-in-kotlin). Pushed; CI watch = bg task b7l32daca. NEXT: read its result.
 - 2026-12-07 ~13:20 REPO LIVE: https://github.com/IvanChanPing/iosmaps-native-ui (PUBLIC), first commit 4cb2b06 pushed
   (no Claude trailer). USER: "use newest from session 1 and 2" -> re-imported session-1 WORKING TREE (5cecfd0 + its
   uncommitted edits + new BlurPreferences/NativePhotoBackdrop/PlaceHeaderBackdrop/drawable-nodpi; excluded .validation*,
