@@ -10,6 +10,16 @@
   (b) build the repo starting from iosmaps-rea (the UI app) and swap its map host to the native renderer;
   (c) model the layer's behaviour on REA findings of iOS Maps/VectorKit (use the running retained REA sessions, never one-shot), NOT on Google Map API semantics.
   ORDER: 1 copy iosmaps-rea app -> 2 add renderer-core (green commit) -> 3 remove Nav SDK + wire native nav -> 4 map layer from REA (last) -> 5 build, secret scan, push.
+- 2026-12-07 ~14:50 USER: "use scripts and let codex do easy work" (memory feedback_iosmaps_native_ui_scripts_and_codex).
+  Codex Sol 6.1 wrote docs/GOOGLE_API_INVENTORY.md (c5b58dd): every Google op -> call sites, native equivalent/gap, slice
+  function ranges. Key facts: NavMapOverlay owns NativeMapView camera/touch/tap slots (forwards camera via setOnCamera);
+  the layer therefore observes touches from a wrapping FrameLayout (non-consuming) and listens via overlay.setOnCamera.
+  Do NOT delete the shared com.iosmaps.rea.flyover helpers wholesale (native code uses them) — only rea's overlay/view +
+  :app's duplicate copies (identical FQCNs exist in :map).
+  REA (VectorKit session 12063, requests-route.jsonl) queued 14:52: durationToAnimateToMapRegion 0x1b6af3830,
+  setMapRegion 0x1b6af3c28, _animateToPosition 0x1b6a7816c, setCenterCoordinate..animationStyle 0x1b6a736e4,
+  EaseInOut 0x1b6a79d9c, EaseOut 0x1b6a6d3c0 -> evidence/inu-*.json (bg watch brtgz66b5).
+  NEXT: read those 6 -> write slice-1 NativeMapHost (map/src/main/java/com/iosmaps/renderer/demo) with iOS timing.
 - 2026-12-07 ~14:20 USER CHOICE: map layer is built NOW with the swap (not last), REA-based, one feature group per
   GitHub commit, app buildable after each. CI 47828671316 (0d48d0a) green, srcDir warning gone.
   LAYER DESIGN (from reading NativeMapView.java in full, 932 lines, 9c90543):
