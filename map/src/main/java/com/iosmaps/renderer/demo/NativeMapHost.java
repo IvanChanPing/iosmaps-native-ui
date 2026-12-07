@@ -190,6 +190,9 @@ public final class NativeMapHost extends FrameLayout {
 
     private void attachLive(NavSession s) {
         overlay.setDroppedPin(null);
+        // User 2026-12-07 "Pins disappear in nav": browse pins and Directions preview lines (all on NativeMarkerLayer)
+        // hide for the whole trip, incl. resume after Activity recreation; endNavigationFromView shows them again.
+        markers.setVisibility(View.GONE);
         if (!s.stepsOnly) enterNavMap();   // Steps mode stays on the flat map (rc1 simrc-0037)
         navView.startLive(s, overlay);
         reinstallCameraHook();   // startLive replaced the overlay's single camera slot with the compass redraw
@@ -203,6 +206,7 @@ public final class NativeMapHost extends FrameLayout {
         leaveNavMap();
         overlay.setDroppedPin(null);
         IosNavView.fade(navView, false);
+        markers.setVisibility(View.VISIBLE);   // browse pins/routes back after End Route
         DiagLog.log("host nav ended dest=" + (ended == null ? "demo" : ended.destName));
         if (navigationEndListener != null) {
             if (ended != null) navigationEndListener.onNavigationEnded(ended.destLat, ended.destLng, ended.destName);
