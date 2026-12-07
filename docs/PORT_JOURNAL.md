@@ -10,6 +10,12 @@
   (b) build the repo starting from iosmaps-rea (the UI app) and swap its map host to the native renderer;
   (c) model the layer's behaviour on REA findings of iOS Maps/VectorKit (use the running retained REA sessions, never one-shot), NOT on Google Map API semantics.
   ORDER: 1 copy iosmaps-rea app -> 2 add renderer-core (green commit) -> 3 remove Nav SDK + wire native nav -> 4 map layer from REA (last) -> 5 build, secret scan, push.
+- 2026-12-07 ~14:05 CI run 47827165374 (22b8cfa) GREEN: :map:assembleDebug + :app:assembleRelease, artifact
+  iosmaps-native-ui-apk 40,255,551 B. Renderer .kt compiled (warning cites AppleFlyoverSource.kt:671 -> kotlin set works).
+  Session-1 uncommitted code compiled too. Follow-up: srcDir() deprecated -> `directories +=` (AGP's own warning).
+  WORKFLOW (user): every edit is committed ON GITHUB via ~/.claude/tools/gh-edit/gh-commit-files.sh (first: 1e5244c).
+  APK still = iOSMapsREA on Google map (step 3 not started). NEXT: step 3 — delete rea Flyover files, swap Google map +
+  Nav SDK for :map NativeMapView/IosNavView in MainActivity/MainScreen, add :map dependency to :app.
 - 2026-12-07 ~13:45 USER: "Native app has flyover" -> DECISION: Flyover comes from the native renderer only. Step 3 deletes
   rea's Google-map Flyover: app/.../FlyoverTileOverlay.kt, FlyoverOverlayView.kt and app/.../rea/flyover/ (4 files; this also
   removes the duplicate-class clash with :map). Users today: MainActivity.kt, CrashTrace.kt, IosMapsApp.kt (grep 13:45).

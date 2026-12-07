@@ -40,9 +40,9 @@ android {
 extensions.configure<com.android.build.api.dsl.LibraryExtension> {
     sourceSets.named("main") {
         val up = "../renderer-core/android-demo/app/src/main"
-        java.srcDir("$up/java")
-        kotlin.srcDir("$up/java")
-        assets.srcDir("$up/assets")
+        java.directories += "$up/java"
+        kotlin.directories += "$up/java"
+        assets.directories += "$up/assets"
         manifest.srcFile("src/main/AndroidManifest.xml")
     }
 }
