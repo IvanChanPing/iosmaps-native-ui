@@ -70,6 +70,9 @@
   DELETED; Google nav deps still in build files (slice 6). Host gained endNavigation() + 5-int setNavigationInsets.
   KNOWN GAPS (Codex table, plan.md L1277): native nav is drive-only/single destination, recomputes its own route (not the
   previewed alternative), no forced night mode, notification tap still opens MapActivity (5c).
+  Committed b130566; CI run 47865126516 = SUCCESS (compile only; not run on a device). NavLayout.kt/NavigationSession.kt
+  confirmed deleted on GitHub (contents API 404). NEXT: 5c notification target, then slice 4 (modes/styles/glass),
+  slice 2 leftovers (POI taps, browse location dot), slice 6 (drop Google deps).
   NEXT: then slice 2 (pins via
   NavGlLayer markers).
 - 2026-12-07 ~15:45 CI 47837617424 (7dbc572) GREEN: NativeMapHost compiles in :map.
