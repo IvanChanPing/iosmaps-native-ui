@@ -351,13 +351,17 @@ class MainActivity : ComponentActivity() {
         val map = googleMap ?: return
         if (navigating || map.host.isNavigating()) return
         val before = map.mapMode
-        val requested = if (mapMode == MapMode.Satellite) NativeMapHost.MODE_SATELLITE else NativeMapHost.MODE_MAP
+        // 3D button (MapChromeState.buildings) picks the tilted variant: Map -> 3D (vector buildings),
+        // Satellite -> Flyover (live photo-3D), as iOS does. NativeMapView.setMode owns the tilt change.
+        val want3D = MapChromeState.buildings
+        val requested = if (mapMode == MapMode.Satellite) {
+            if (want3D) NativeMapHost.MODE_FLYOVER else NativeMapHost.MODE_SATELLITE
+        } else {
+            if (want3D) NativeMapHost.MODE_3D else NativeMapHost.MODE_MAP
+        }
         if (before != requested) cancelPlaceFlight("map mode")
         map.setMapMode(requested)
-        if (map.mapMode != before) {
-            MapChromeState.buildings = false // Native Map/Satellite entry resets pitch to flat.
-            publishCamera(map)
-        }
+        if (map.mapMode != before) publishCamera(map)
         map.requestTraffic(trafficOn)
         map.requestLabels(labelsOn)
         if (mapMode == MapMode.Transit) DiagLog.post("native transit emphasis requested=true applied=false unsupported=no-transit-style-switch")
@@ -912,8 +916,8 @@ class MainActivity : ComponentActivity() {
         MapChromeState.onPitchTap = {
             googleMap?.let { map ->
                 val goTo3D = !MapChromeState.buildings
-                applyPitch(map, goTo3D)
                 MapChromeState.buildings = goTo3D
+                applyMapMode() // native 3D / Flyover mode, tilt animated by the renderer
                 LiveTune.buildings3d = goTo3D; map.deferredGoogleMap?.isBuildingsEnabled = goTo3D // TODO(slice 4): native building layer. // 3D also = raised buildings (same as nav "Show raised buildings", user 2026-12-01)
                 DiagLog.post("pitch tap -> 3D=$goTo3D tilt=${map.cameraPosition.tilt} zoom=${map.cameraPosition.zoom} buildings=${map.deferredGoogleMap?.isBuildingsEnabled}")
             }
@@ -929,17 +933,6 @@ class MainActivity : ComponentActivity() {
             Toast.makeText(this, if (on) "Logging on" else "Logging off", Toast.LENGTH_SHORT).show()
         }
         publishCamera(map)
-    }
-
-    /** 2D/3D camera: 3D = tilt LiveTune.pitchTiltDeg (and zoom in to LiveTune.pitchMinZoom if set and further out),
-     *  2D = tilt 0. Animated over LiveTune.pitchAnimMs (0 = jump). Building layer follows LiveTune.buildings3d. */
-    private fun applyPitch(map: NativeSlice1Map, to3D: Boolean) {
-        map.deferredGoogleMap?.isBuildingsEnabled = LiveTune.buildings3d // TODO(slice 4): camera pitch is slice 1; buildings are later.
-        val cur = map.cameraPosition
-        val b = CameraPosition.Builder(cur).tilt(if (to3D) LiveTune.pitchTiltDeg else 0f)
-        if (to3D && LiveTune.pitchMinZoom > 0f && cur.zoom < LiveTune.pitchMinZoom) b.zoom(LiveTune.pitchMinZoom)
-        val update = CameraUpdateFactory.newCameraPosition(b.build())
-        if (LiveTune.pitchAnimMs > 0) map.animateCamera(update, LiveTune.pitchAnimMs, null) else map.moveCamera(update)
     }
 
     /**
