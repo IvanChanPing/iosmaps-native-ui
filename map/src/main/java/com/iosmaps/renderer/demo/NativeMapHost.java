@@ -1,0 +1,345 @@
+package com.iosmaps.renderer.demo;
+
+import android.content.Context;
+import android.os.Bundle;
+import android.os.SystemClock;
+import android.view.GestureDetector;
+import android.view.MotionEvent;
+import android.view.View;
+import android.view.animation.PathInterpolator;
+import android.widget.FrameLayout;
+
+/**
+ * NativeMapHost — the map layer between the iOS-style UI app (com.iosmaps.rea) and the native iOS-tile renderer.
+ * One public view that the UI places where Google's NavigationView used to be. It owns the full-bleed NativeMapView,
+ * the NavMapOverlay (route line / car / pins, which also owns the native camera, touch and tap slots) and the TileStore,
+ * and offers the camera/projection/padding/listener surface the UI used from GoogleMap (slice 1 of the port,
+ * docs/PORT_JOURNAL.md; Google API map: docs/GOOGLE_API_INVENTORY.md section 1).
+ *
+ * Lives in package com.iosmaps.renderer.demo inside :map's own sources because the renderer members it needs
+ * (setNavCamera, latLngToScreen, screenToLatLng, zoomValue, bearingRad, listeners, NavMapOverlay) are package-private,
+ * and renderer-core must stay byte-identical to upstream iosmaps-native-test.
+ *
+ * Units (same as Google's camera so UI call sites keep their meaning):
+ *   zoom   = Google-style zoom level; native scale = density * 2^(zoom - 13) (native world = 2^21 * scale px, Google world
+ *            = 256 * 2^zoom * density px; also NavMapOverlay.zoomLevel's 17 + log2(scale / (16 * density))).
+ *   tilt   = degrees from straight down (native pitch radians, max NativeMapView.MAX_PITCH = 60 deg).
+ *   bearing= degrees clockwise from north (native bearingRad is the same direction: NavMapOverlay heading-up sets bearing = course).
+ *   target = the ground point at the centre of the padded viewport (Google semantics of setPadding).
+ *
+ * iOS behaviour (REA, VectorKit 24B156 session 12063, memory reference_ios_camera_animation_rea_2026_12_07):
+ *   animated moves use VKAnimationCurveEaseInOut = CAMediaTimingFunction easeInEaseOut = cubic-bezier(0.42, 0, 0.58, 1)
+ *   (-[VKMapCameraController _animateToPosition:...] 0x1b6a7816c default curve; control points from Apple's docs);
+ *   default duration = -[VKMapCameraController durationToAnimateToMapRegion:] 0x1b6af3830: clamp(1300 * |delta camera
+ *   position| in normalized world units, 0.2 s, 1.0 s); duration <= 0 jumps and reports finished.
+ *   The camera position used here is OUR camera (eye at (h/2)/tan(FOV/2) px above the ground centre, FOV = renderer's 30 deg),
+ *   so the distance metric is iOS's formula applied to the native camera, not VectorKit's own altitude model.
+ *
+ * Camera events (Google-style): onMoveStarted(reason) once per motion (REASON_GESTURE when a finger is/was down,
+ * REASON_API_ANIMATION during animateCamera/fitBounds, REASON_DEVELOPER_ANIMATION otherwise), onMove on every published
+ * camera that actually changed, onIdle IDLE_MS after the last change with no finger down and no animation running
+ * (native pan glide and zoom tweens keep it moving until they stop). Touches are OBSERVED in dispatchTouchEvent, never
+ * consumed, so the native gestures and NavMapOverlay keep working unchanged.
+ *
+ * Observability: every move-start/idle/animate/fit decision is logged through the renderer's DiagLog ("host ...").
+ * Status: compile-only in CI; on-device behaviour UNVERIFIED until the UI is wired to it (slice 1b).
+ */
+public final class NativeMapHost extends FrameLayout {
+    public static final int REASON_GESTURE = 1, REASON_API_ANIMATION = 2, REASON_DEVELOPER_ANIMATION = 3;
+    public static final int MODE_MAP = NativeMapView.MODE_MAP, MODE_3D = NativeMapView.MODE_3D,
+            MODE_FLYOVER = NativeMapView.MODE_FLYOVER, MODE_SATELLITE = NativeMapView.MODE_SATELLITE;
+    private static final long IDLE_MS = 120;
+    /** iOS VKAnimationCurveEaseInOut = CAMediaTimingFunction easeInEaseOut (Apple docs: control points (0.42,0) (0.58,1)). */
+    private static final PathInterpolator IOS_EASE_IN_OUT = new PathInterpolator(0.42f, 0f, 0.58f, 1f);
+
+    /** Immutable camera in Google units (see class doc). */
+    public static final class Camera {
+        public final double lat, lng; public final float zoom, tilt, bearing;
+        public Camera(double lat, double lng, float zoom, float tilt, float bearing) {
+            this.lat = lat; this.lng = lng; this.zoom = zoom; this.tilt = tilt; this.bearing = bearing;
+        }
+        @Override public String toString() {
+            return String.format(java.util.Locale.US, "(%.6f,%.6f z%.2f t%.1f b%.1f)", lat, lng, zoom, tilt, bearing);
+        }
+    }
+    public interface CameraListener { void onMoveStarted(int reason); void onMove(); void onIdle(); }
+    public interface AnimationCallback { void onFinish(); void onCancel(); }
+    public interface LongPressListener { void onLongPress(double lat, double lng); }
+    /** Confirmed single tap in this view's pixels (marker hit-testing is the caller's job). */
+    public interface TapListener { void onTap(float x, float y); }
+
+    private final NativeMapView map;
+    private final NavMapOverlay overlay;
+    private final float density;
+    private final GestureDetector tapDetector;
+    private TileStore tiles;
+    private CameraListener cameraListener;
+    private LongPressListener longPressListener;
+    private TapListener tapListener;
+    private int padL, padT, padR, padB;
+    // animating is declared here, before the idleCheck lambda that reads it (JLS 8.3.3 forward-reference rule: a lambda
+    // in a field initializer may not name a field declared below it).
+    private boolean fingerDown, touchedSinceIdle, moving, animating;
+    private double lastLat = Double.NaN, lastLng = Double.NaN; private float lastScale = Float.NaN, lastPitch = Float.NaN, lastBearing = Float.NaN;
+
+    public NativeMapHost(Context context) {
+        super(context);
+        density = context.getResources().getDisplayMetrics().density;
+        map = new NativeMapView(context);
+        addView(map, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
+        overlay = new NavMapOverlay(context, map);   // draws only; touches fall through to the map (MapActivity contract)
+        addView(overlay, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
+        overlay.setOnCamera(this::onCameraPublished);   // the overlay owns map.setCameraListener and forwards it here
+        map.setLongPressListener((lat, lng) -> { if (longPressListener != null) longPressListener.onLongPress(lat, lng); });
+        tapDetector = new GestureDetector(context, new GestureDetector.SimpleOnGestureListener() {
+            @Override public boolean onDown(MotionEvent e) { return true; }
+            @Override public boolean onSingleTapConfirmed(MotionEvent e) {
+                if (tapListener != null) tapListener.onTap(e.getX(), e.getY());
+                return true;
+            }
+        });
+        DiagLog.log("host created density=" + density);
+    }
+
+    // ---------------------------------------------------------------- tiles + lifecycle (MapActivity's sequence)
+
+    /** Creates the TileStore exactly like MapActivity (assets + permanent filesDir/native-tiles cache) and attaches it. */
+    public void attachTiles() {
+        if (tiles != null) return;
+        tiles = new TileStore(getContext().getAssets(), new java.io.File(getContext().getFilesDir(), "native-tiles"), status -> {
+            if (status != null) DiagLog.log("host tiles " + status);
+            map.refreshVisible();
+        });
+        map.setTileStore(tiles);
+    }
+    public void onResume() { map.onResume(); map.refreshVisible(); }
+    public void onPause() { cancelAnimation(true); map.onPause(); }
+    public void saveCamera(Bundle state) { map.saveCamera(state); }
+    public void restoreCamera(Bundle state) { map.restoreCamera(state); }
+    /** Releases tile work; does not end a live NavSession trip (same split as MapActivity.onDestroy). */
+    public void release() { cancelAnimation(true); if (tiles != null) { tiles.close(); tiles = null; } }
+
+    // ---------------------------------------------------------------- listeners
+
+    public void setCameraListener(CameraListener l) { cameraListener = l; }
+    public void setLongPressListener(LongPressListener l) { longPressListener = l; }
+    public void setTapListener(TapListener l) { tapListener = l; }
+
+    @Override public boolean dispatchTouchEvent(MotionEvent ev) {
+        int a = ev.getActionMasked();
+        if (a == MotionEvent.ACTION_DOWN) {
+            fingerDown = true; touchedSinceIdle = true;
+            cancelAnimation(true);   // a touch interrupts a programmatic move, like an iOS gesture interrupting VKAnimation
+        } else if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL) {
+            fingerDown = false; scheduleIdle();
+        }
+        tapDetector.onTouchEvent(ev);
+        return super.dispatchTouchEvent(ev);
+    }
+
+    private final Runnable idleCheck = () -> {
+        if (fingerDown || animating) return;   // finger-up / animation end reschedule it
+        if (moving) {
+            moving = false; touchedSinceIdle = false;
+            DiagLog.log("host idle " + getCamera());
+            if (cameraListener != null) cameraListener.onIdle();
+        }
+    };
+    private void scheduleIdle() { removeCallbacks(idleCheck); postDelayed(idleCheck, IDLE_MS); }
+
+    /** Runs on every native publishFrame (also tile arrivals and palette changes): only real camera changes count. */
+    private void onCameraPublished() {
+        double la = map.centerLat(), ln = map.centerLng(); float s = map.zoomValue(), p = map.pitch(), b = map.bearingRad();
+        if (la == lastLat && ln == lastLng && s == lastScale && p == lastPitch && b == lastBearing) return;
+        lastLat = la; lastLng = ln; lastScale = s; lastPitch = p; lastBearing = b;
+        if (!moving) {
+            moving = true;
+            int reason = animating ? REASON_API_ANIMATION : (fingerDown || touchedSinceIdle) ? REASON_GESTURE : REASON_DEVELOPER_ANIMATION;
+            DiagLog.log("host moveStarted reason=" + reason);
+            if (cameraListener != null) cameraListener.onMoveStarted(reason);
+        }
+        if (cameraListener != null) cameraListener.onMove();
+        scheduleIdle();
+    }
+
+    // ---------------------------------------------------------------- units
+
+    public float zoomLevel(float scale) { return (float) (13.0 + Math.log(scale / density) / Math.log(2.0)); }
+    public float nativeScale(float zoom) { return (float) (density * Math.pow(2.0, zoom - 13.0)); }
+    /** Native clamp is 1/4096 .. 256 * density (NativeMapView.clampZoom / maxZoom). */
+    public float minZoomLevel() { return zoomLevel(1f / 4096f); }
+    public float maxZoomLevel() { return zoomLevel(256f * density); }
+
+    // ---------------------------------------------------------------- padding (Google setPadding semantics)
+
+    /** Four-edge viewport padding in px; the camera target stays put and moves to the new padded centre. */
+    public void setMapPadding(int left, int top, int right, int bottom) {
+        if (left == padL && top == padT && right == padR && bottom == padB) return;
+        Camera keep = getWidth() > 0 ? getCamera() : null;
+        padL = left; padT = top; padR = right; padB = bottom;
+        if (keep != null) applyCamera(keep);
+    }
+    private float padCx() { return padL + (getWidth() - padL - padR) / 2f; }
+    private float padCy() { return padT + (getHeight() - padT - padB) / 2f; }
+
+    // ---------------------------------------------------------------- camera
+
+    public Camera getCamera() {
+        double lat = map.centerLat(), lng = map.centerLng();
+        if (getWidth() > 0 && getHeight() > 0) {
+            double[] ll = map.screenToLatLng(padCx(), padCy());
+            if (ll != null) { lat = ll[0]; lng = ll[1]; }
+        }
+        float bearing = (float) Math.toDegrees(map.bearingRad());
+        bearing = ((bearing % 360f) + 360f) % 360f;
+        return new Camera(lat, lng, zoomLevel(map.zoomValue()), (float) Math.toDegrees(map.pitch()), bearing);
+    }
+
+    /** Instant move (Google moveCamera). Cancels a running animation (its callback gets onCancel). */
+    public void moveCamera(Camera c) { cancelAnimation(true); applyCamera(c); }
+
+    /** Puts c.target at the padded centre: rows of the screen are constant-depth ground lines, so a same-row shift is exact. */
+    private void applyCamera(Camera c) {
+        float scale = nativeScale(c.zoom), brad = (float) Math.toRadians(c.bearing), prad = (float) Math.toRadians(c.tilt);
+        int w = getWidth(), h = getHeight();
+        if (w <= 0 || h <= 0) { map.setNavCamera(c.lat, c.lng, scale, brad, prad, 0.5f); return; }
+        float yFrac = padCy() / h;
+        map.setNavCamera(c.lat, c.lng, scale, brad, prad, yFrac);
+        float dx = padCx() - w / 2f;
+        if (Math.abs(dx) > 0.5f) {
+            double[] g = map.screenToLatLng(w / 2f - dx, yFrac * h);
+            if (g != null) map.setNavCamera(g[0], g[1], scale, brad, prad, yFrac);
+        }
+    }
+
+    private AnimationCallback animCallback;
+    private Camera animFrom, animTo;
+    private long animStart, animMs;
+    private final Runnable animStep = new Runnable() {
+        @Override public void run() {
+            if (!animating) return;
+            float t = animMs <= 0 ? 1f : Math.min(1f, (SystemClock.uptimeMillis() - animStart) / (float) animMs);
+            applyCamera(interpolate(animFrom, animTo, IOS_EASE_IN_OUT.getInterpolation(t)));
+            if (t < 1f) { postOnAnimation(this); return; }
+            animating = false;
+            AnimationCallback cb = animCallback; animCallback = null;
+            DiagLog.log("host animate finish " + animTo);
+            if (cb != null) cb.onFinish();
+            scheduleIdle();
+        }
+    };
+
+    /**
+     * Animated move (Google animateCamera). durationMs < 0 = iOS default (durationToAnimateToMapRegion); 0 = jump and
+     * finish (iOS duration <= 0). Curve = iOS EaseInEaseOut. A touch, moveCamera or a newer animation cancels it.
+     */
+    public void animateCamera(Camera target, int durationMs, AnimationCallback cb) {
+        cancelAnimation(true);
+        Camera from = getCamera();
+        long ms = durationMs < 0 ? iosDurationMs(from, target) : durationMs;
+        DiagLog.log("host animate " + from + " -> " + target + " ms=" + ms + (durationMs < 0 ? " (iOS default)" : ""));
+        if (ms <= 0) { applyCamera(target); if (cb != null) post(cb::onFinish); return; }
+        animFrom = from; animTo = target; animMs = ms; animCallback = cb;
+        animStart = SystemClock.uptimeMillis(); animating = true;
+        postOnAnimation(animStep);
+    }
+    public boolean isAnimating() { return animating; }
+
+    /** Stops a running animation where it is; notifies onCancel when asked (Google CancelableCallback.onCancel). */
+    public void cancelAnimation(boolean notify) {
+        if (!animating) return;
+        animating = false; removeCallbacks(animStep);
+        AnimationCallback cb = animCallback; animCallback = null;
+        DiagLog.log("host animate cancel");
+        if (notify && cb != null) cb.onCancel();
+        scheduleIdle();
+    }
+
+    /** Web-Mercator straight-line pan (shortest way round), zoom linear in levels (= log scale), tilt linear, bearing shortest arc. */
+    private static Camera interpolate(Camera a, Camera b, float e) {
+        double ax = NativeMapView.worldX(a.lng), bx = NativeMapView.worldX(b.lng);
+        if (bx - ax > 2048) bx -= 4096; else if (ax - bx > 2048) bx += 4096;
+        double ay = NativeMapView.worldY(a.lat), by = NativeMapView.worldY(b.lat);
+        double x = ax + (bx - ax) * e, y = ay + (by - ay) * e;
+        x = ((x % 4096) + 4096) % 4096;
+        float db = ((b.bearing - a.bearing + 540f) % 360f) - 180f;
+        return new Camera(NativeMapView.latOf(y), NativeMapView.lngOf(x), a.zoom + (b.zoom - a.zoom) * e,
+                a.tilt + (b.tilt - a.tilt) * e, a.bearing + db * e);
+    }
+
+    /** iOS durationToAnimateToMapRegion applied to our camera: clamp(1300 * |dpos|, 0.2 s, 1.0 s), pos in world/4096 units. */
+    private long iosDurationMs(Camera a, Camera b) {
+        double[] pa = cameraPosition(a), pb = cameraPosition(b);
+        double dx = pb[0] - pa[0], dy = pb[1] - pa[1], dz = pb[2] - pa[2];
+        if (dx > 0.5) dx -= 1; else if (dx < -0.5) dx += 1;
+        double s = Math.min(Math.sqrt(dx * dx + dy * dy + dz * dz) * 1300.0, 1.0);
+        return Math.round(Math.max(s, 0.2) * 1000.0);
+    }
+    private double[] cameraPosition(Camera c) {
+        double h = Math.max(1, getHeight());
+        double eyePx = (h / 2.0) / Math.tan(Math.toRadians(NativeGpuRenderer.BUILDING_FOV_DEG) / 2.0);
+        double worldPx = 4096.0 * 512.0 * nativeScale(c.zoom);
+        return new double[]{NativeMapView.worldX(c.lng) / 4096.0, NativeMapView.worldY(c.lat) / 4096.0, eyePx / worldPx};
+    }
+
+    /**
+     * Fit a lat/lng box inside the padded viewport minus marginPx (Google newLatLngBounds: result is north-up, flat).
+     * durationMs as animateCamera; before first layout the fit waits for the first layout pass (Google would throw).
+     */
+    public void fitBounds(double south, double west, double north, double east, int marginPx, int durationMs, AnimationCallback cb) {
+        if (getWidth() <= 0 || getHeight() <= 0) {
+            addOnLayoutChangeListener(new OnLayoutChangeListener() {
+                @Override public void onLayoutChange(View v, int l, int t, int r, int b, int ol, int ot, int or, int ob) {
+                    if (r - l <= 0 || b - t <= 0) return;
+                    removeOnLayoutChangeListener(this);
+                    fitBounds(south, west, north, east, marginPx, durationMs, cb);
+                }
+            });
+            DiagLog.log("host fit deferred until layout");
+            return;
+        }
+        double x0 = NativeMapView.worldX(west), x1 = NativeMapView.worldX(east);
+        if (x1 < x0) x1 += 4096;   // box crosses the antimeridian
+        double y0 = NativeMapView.worldY(north), y1 = NativeMapView.worldY(south);
+        double availW = Math.max(1, getWidth() - padL - padR - 2.0 * marginPx), availH = Math.max(1, getHeight() - padT - padB - 2.0 * marginPx);
+        double spanX = Math.max(1e-9, x1 - x0), spanY = Math.max(1e-9, y1 - y0);
+        float scale = (float) Math.min(availW / (spanX * 512.0), availH / (spanY * 512.0));
+        scale = Math.max(1f / 4096f, Math.min(256f * density, scale));
+        double cx = ((x0 + x1) / 2 % 4096 + 4096) % 4096, cy = (y0 + y1) / 2;
+        Camera target = new Camera(NativeMapView.latOf(cy), NativeMapView.lngOf(cx), zoomLevel(scale), 0f, 0f);
+        DiagLog.log("host fit box=" + south + "," + west + "," + north + "," + east + " margin=" + marginPx + " -> " + target);
+        if (durationMs == 0) { moveCamera(target); if (cb != null) post(cb::onFinish); }
+        else animateCamera(target, durationMs, cb);
+    }
+
+    // ---------------------------------------------------------------- projection
+
+    /** lat/lng -> this view's px, or null when the point is behind the camera / over the horizon. */
+    public float[] toScreen(double lat, double lng) {
+        float[] out = new float[2];
+        return map.latLngToScreen(lat, lng, out) ? out : null;
+    }
+    /** px -> ground {lat, lng}, or null before layout. */
+    public double[] fromScreen(float x, float y) { return map.screenToLatLng(x, y); }
+    /** {south, west, north, east} of the ground under the four corners (Google visibleRegion.latLngBounds). */
+    public double[] visibleBounds() {
+        int w = getWidth(), h = getHeight();
+        if (w <= 0 || h <= 0) return null;
+        double s = 90, n = -90, west = 180, e = -180;
+        float[][] corners = {{0, 0}, {w, 0}, {0, h}, {w, h}};
+        for (float[] c : corners) {
+            double[] ll = map.screenToLatLng(c[0], c[1]);
+            if (ll == null) continue;
+            s = Math.min(s, ll[0]); n = Math.max(n, ll[0]); west = Math.min(west, ll[1]); e = Math.max(e, ll[1]);
+        }
+        return n < s ? null : new double[]{s, west, n, e};
+    }
+
+    // ---------------------------------------------------------------- modes (slice 4 builds on these)
+
+    public void setMapMode(int mode) { map.setMode(mode); }
+    public int mapMode() { return map.mode(); }
+
+    NativeMapView nativeMap() { return map; }
+    NavMapOverlay navOverlay() { return overlay; }
+}
