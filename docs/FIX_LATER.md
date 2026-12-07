@@ -21,7 +21,9 @@ Items here are NOT being worked on now. Each says where it comes from; move an i
    labels switch do nothing on the native map yet.
 8. **Frosted-glass backdrop snapshot** (slice 4) — the Compose glass behind sheets no longer samples the map.
 9. **Tapping places (POIs) on the map** (slice 2 leftover) — opens nothing yet.
-10. **Blue "my location" dot while browsing** (slice 2 leftover) — not drawn yet.
+   User 2026-12-07: REA work should already have the iOS label-pick/place-ID mechanism; reuse it, but "not yet".
+   Today taps are only logged ("map tap unresolved poi"); the native renderer has no label hit-test or place IDs.
+10. ~~Blue "my location" dot while browsing~~ — done f801cec (compile-only, phone UNVERIFIED).
 11. **Selected-pin title bubble** — showInfoWindow is stored and logged only; the iOS selected-pin title look has not
     been read from REA yet.
 12. **Pins may trail the map by up to one frame while panning** — pins/route previews are a View above the GL map.
