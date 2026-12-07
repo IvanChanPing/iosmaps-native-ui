@@ -44,7 +44,7 @@ public final class NativeMarkerLayer extends View {
         private double lat, lng;
         private Bitmap icon;
         private float anchorX = 0.5f, anchorY = 1f, alpha = 1f, rotation, zIndex;
-        private boolean visible = true, infoWindow, removed;
+        private boolean visible = true, clickable = true, infoWindow, removed;
         private Object tag;
         private String title;
 
@@ -67,6 +67,10 @@ public final class NativeMarkerLayer extends View {
         public void setZIndex(float z) { zIndex = z; layer.changed(true); }
         public boolean isVisible() { return visible; }
         public void setVisible(boolean v) { visible = v; layer.changed(false); }
+        /** My Location artwork draws normally but never intercepts pin/route taps.
+         * Existing markers remain clickable by default; hit() alone consults this flag. */
+        public boolean isClickable() { return clickable; }
+        public void setClickable(boolean c) { clickable = c; }
         public Object getTag() { return tag; }
         public void setTag(Object t) { tag = t; }
         public String getTitle() { return title; }
@@ -248,7 +252,7 @@ public final class NativeMarkerLayer extends View {
         if (sortDirty) { Collections.sort(markers, ORDER); sortDirty = false; }
         for (int i = markers.size() - 1; i >= 0; i--) {
             Marker m = markers.get(i);
-            if (!m.visible || m.icon == null) continue;
+            if (!m.visible || !m.clickable || m.icon == null) continue;
             if (!map.latLngToScreen(m.lat, m.lng, xy)) continue;
             double dx = x - xy[0], dy = y - xy[1];
             double r = Math.toRadians(-m.rotation), cos = Math.cos(r), sin = Math.sin(r);

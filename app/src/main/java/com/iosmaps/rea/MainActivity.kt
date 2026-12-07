@@ -58,7 +58,8 @@ import androidx.compose.ui.viewinterop.AndroidView
  *
  * Slice 1b: the full-bleed browse surface is one NativeMapHost. NativeSlice1Map delegates camera,
  * projection, padding, listeners and location centering to it; Compose retains the existing chrome.
- * Slice 2b: result/marked/favourite/Home/Work pins use native markers. TODO(slice 2): POI clicks and location artwork.
+ * Slice 2b: result/marked/favourite/Home/Work pins and the browse My Location dot use native markers.
+ * Built-in POI taps log unresolved selection until rendered-hit and place-identity APIs exist.
  * Slice 3b: Directions casing/stroke pairs and route-time label markers use the native host.
  * TODO(slice 4): map modes/styles/traffic/colour scheme and glass snapshots.
  * Slice 5b: GO and restored live trips attach native guidance on this host; app-owned safety,
@@ -112,6 +113,8 @@ class MainActivity : ComponentActivity() {
     // [C3/B02] One foreground cache; composition reads position without LocationManager/Binder calls.
     private val userPositionCache by lazy { UserPositionCache(applicationContext) }
     private val cachedUserProvider: () -> Pair<Double, Double>? = { userPositionCache.position }
+    private var browseLocationIcon: Bitmap? = null // immutable after off-main assembly; never recycled after publication
+    private var browseLocationMarker: NativeMarker? = null // decorative, unrelated to search/card selection
     private val directionsLocationOwner = Any()
     private var returningFromLocationSettings = false
     private var resultPinMotion: ResultPinMotion? = null // owns result-pin entrance, retention and fade-out
@@ -176,6 +179,7 @@ class MainActivity : ComponentActivity() {
         Directions.onStartNavigation = goHandler
         val mv = NativeMapHost(this).also { mapView = it }
         val map = NativeSlice1Map(mv).also { googleMap = it }
+        loadBrowseLocationIcon()
         map.onUserTouch = { cancelPlaceFlight("gesture") }
         map.restoreCamera(savedInstanceState)
         mv.attachTiles()
@@ -230,7 +234,7 @@ class MainActivity : ComponentActivity() {
                 if (PlaceSearch.selectedId == null) PlaceSearch.userProvider()?.let { (lat, lon) -> LookAroundState.prefetch(lat, lon) }
             }
         })
-        // TODO(slice 2/4): POI/location artwork and modes/snapshots stay deferred.
+        // TODO(slice 2/4): native POI identities and modes/snapshots stay deferred.
         // Do not fake Google's map-loaded callback from construction, layout, camera idle or tile arrival.
         GlassBackdrop.onImage = { trackGlass(map, mv) }
         wireMapChrome(map)
@@ -618,9 +622,11 @@ class MainActivity : ComponentActivity() {
                 if (result != null) { if (PlaceSearch.results.any { it.id == result.id }) PlaceSearch.select(result) else PlaceSearch.openPlace(result); true } else false
             }
         }
-        // Tap a place on the map → its place card. Only the ID crosses over, so a future engine plugs in here.
-        map.deferredGoogleMap?.setOnPoiClickListener { poi -> // TODO(slice 2): native POI identities.
-            DiagLog.post("map poi tap"); PlaceSearch.openPlaceId(poi.placeId) }
+        // Confirmed unmatched browse taps: host already tried app pins, then clickable route lines.
+        // No rendered-label hit or provider ID exists; never open a guessed card from coordinates/text.
+        map.host.setTapListener { x, y ->
+            if (!navigating) DiagLog.post("map tap unresolved poi: x=" + x.roundToInt() + " y=" + y.roundToInt() + " hitTest=false placeId=false")
+        }
         map.setOnMapLongClickListener { position ->
             if (LiveTune.markMyLocation && !navigating && Directions.place == null) {
                 PlaceSearch.markLocation(this, position.latitude, position.longitude)
@@ -1001,8 +1007,9 @@ class MainActivity : ComponentActivity() {
         })
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
-                snapshotFlow { userPositionCache.position to userPositionCache.availability }.collect {
+                snapshotFlow { Triple(userPositionCache.position, userPositionCache.availability, navigating) }.collect {
                     Directions.locationChanged(directionsLocationOwner)
+                    updateBrowseLocation()
                 }
             }
         }
@@ -1121,6 +1128,7 @@ class MainActivity : ComponentActivity() {
 
     private fun prepareNativeTrip() {
         navigating = true
+        updateBrowseLocation() // hide before native.startNavigation publishes its own puck
         cancelPlaceFlight("native navigation")
         boundsSettle?.let { mainHandler.removeCallbacks(it) }; boundsSettle = null
         routeFitSeq++; routeFitInFlight = 0
@@ -1139,6 +1147,7 @@ class MainActivity : ComponentActivity() {
         val retained = nativeDestination
         nativeDestination = null
         navigating = false
+        updateBrowseLocation()
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         Directions.close()
         applyAppearance()
@@ -1212,9 +1221,69 @@ class MainActivity : ComponentActivity() {
         else locationPermission.launch(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION))
     }
 
-    @SuppressLint("MissingPermission") // only called after hasLocationPermission()
+    /** My Location (browse): reuse ios_puck_circle.png and NavMapOverlay.drawCarDisc's r84/r77 geometry.
+     * Invocation: once after host creation. Decode and assembly run on IO; publish only the immutable result.
+     * Lifecycle cancellation prevents late publication; completion reads the current fix/trip state.
+     * Native guidance keeps its driving arrow and size. Acceptance: compare rim/shadow at phone density. */
+    private fun loadBrowseLocationIcon() {
+        val diameter = LiveTune.browseLocationDiameterDp.coerceIn(1f, 64f) * resources.displayMetrics.density
+        val color = LiveTune.browseLocationColor
+        val appAssets = applicationContext.assets
+        lifecycleScope.launch {
+            try {
+                val icon = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    val art = appAssets.open("ios_puck_circle.png").use {
+                        android.graphics.BitmapFactory.decodeStream(it)
+                    } ?: throw java.io.IOException("puck-circle decode returned null")
+                    // Existing 192px artwork: outer disc r84, blue face r77; preserve the original shadow.
+                    val side = kotlin.math.ceil((diameter * 192f / 168f).toDouble()).toInt()
+                    val raster = Bitmap.createBitmap(side, side, Bitmap.Config.ARGB_8888)
+                    val canvas = Canvas(raster)
+                    val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+                    canvas.drawBitmap(art, null, android.graphics.RectF(0f, 0f, side.toFloat(), side.toFloat()), paint)
+                    paint.color = color
+                    canvas.drawCircle(side / 2f, side / 2f, side * 77f / 192f, paint)
+                    val immutable = raster.copy(Bitmap.Config.ARGB_8888, false)
+                        ?: throw java.io.IOException("puck-circle copy returned null")
+                    art.recycle(); raster.recycle() // only unpublished temporary images
+                    immutable
+                }
+                if (isFinishing || isDestroyed) return@launch
+                browseLocationIcon = icon
+                updateBrowseLocation()
+            } catch (e: java.io.IOException) {
+                DiagLog.post("browse location artwork unavailable: " + e.javaClass.simpleName)
+            }
+        }
+    }
+
+    /** Blue My Location dot while browsing; never recentres or changes location-follow mode.
+     * Invocation: STARTED cache collector, permission/recenter, trip entry/end and icon readiness.
+     * Contract: UI thread; coarse OR fine grant plus Ready fix; null/denied/stopped/trip state hides it.
+     * NativeMarkerLayer supplies projection/invalidation. Decorative artwork never masks a pin/route tap.
+     * No accuracy ring/heading is fabricated from the coordinate-only cache.
+     * Acceptance: deny/grant, pan, passive updates, stop/start, GO/End and running-trip recreation. */
+    private fun updateBrowseLocation() {
+        val map = googleMap
+        val fix = userPositionCache.position?.takeIf {
+            !navigating && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) &&
+                userPositionCache.availability == PositionAvailability.Ready && hasLocationPermission()
+        }
+        val icon = browseLocationIcon
+        if (map == null || fix == null || icon == null) {
+            browseLocationMarker?.isVisible = false
+            return
+        }
+        val marker = browseLocationMarker ?: map.addMarker(LatLng(fix.first, fix.second), icon).also {
+            it.setAnchor(0.5f, 0.5f); it.isClickable = false; it.title = "My Location"
+            browseLocationMarker = it
+        }
+        marker.setPosition(fix.first, fix.second)
+        marker.isVisible = true
+    }
+
     private fun enableMyLocation() {
-        googleMap?.deferredGoogleMap?.isMyLocationEnabled = true // TODO(slice 2): native browse dot/accuracy layer.
+        updateBrowseLocation()
     }
 
     /** Centres on the newest last-known fix; if none, asks for one current fix (API 30+). */
@@ -1274,7 +1343,7 @@ class MainActivity : ComponentActivity() {
     override fun onPause() { PerfHint.stop(); cancelPlaceFlight("pause"); googleMap?.pause(); super.onPause() }
     // [C3/B02] Stop invalidates pending seeds and unregisters passive delivery; a destroyed activity cannot
     // retain its global provider callback. Identity check preserves a newer activity's registration.
-    override fun onStop() { routeMotion.finish(); userPositionCache.stop(); super.onStop(); DiagLog.spill() } // spill: unsent log lines -> outbox
+    override fun onStop() { browseLocationMarker?.isVisible = false; routeMotion.finish(); userPositionCache.stop(); super.onStop(); DiagLog.spill() } // spill: unsent log lines -> outbox
     override fun onDestroy() {
         nativeRequestGeneration++
         routeMotion.clear()
@@ -1285,6 +1354,8 @@ class MainActivity : ComponentActivity() {
         Directions.unbindLocation(directionsLocationOwner)
         if (Directions.onStartNavigation === goHandler) Directions.onStartNavigation = {}
         userPositionCache.close()
+        browseLocationMarker?.remove(); browseLocationMarker = null
+        browseLocationIcon = null // release by reachability, never recycle an image after publication
         // Cancel pin callbacks before releasing the native host; later pin updates become no-ops.
         if (PlaceSearch.onMarkedChanged === markedPinsChanged) PlaceSearch.onMarkedChanged = {}
         markedPinsChanged = null

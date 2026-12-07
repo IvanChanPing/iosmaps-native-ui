@@ -15,6 +15,10 @@ object LiveTune {
     var pitchMinZoom = 0f
     var pitchAnimMs = 400
     var buildings3d = false
+    // MainActivity: blue My Location dot with the renderer's puck-circle rim/shadow, no driving arrow.
+    // Source/rebuild tuning follows this object; 16dp is a design default, not an iOS measurement.
+    var browseLocationDiameterDp = 16f
+    var browseLocationColor = 0xFF007AFF.toInt()
     // Directions preview only: first-repository line/label timings and thin route geometry.
     // Purpose/Invocation: RouteLineMotion + MainActivity.drawRoutes; no guidance/car-card changes.
     // Contract: nonnegative durations, DP widths; source tuning matches this object's existing policy.
