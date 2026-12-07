@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.INTERNET" />
+    <!-- DEBUG perf trace upload picks a validated internet network (DiagLog, Claude 2026-12-01). -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- Live turn-by-turn (NavSession / NavService, 2026-12-05): GPS, the location foreground service that keeps guidance
+         running in the background, and its navigation notification (Android 13+ asks for it). -->
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- Purpose: require the retained renderer's GLES3 contract at installation.
+         Invocation: package compatibility check; no new permission or package ID.
+         Verification: XML parsed; Android packaging/device acceptance pending. -->
+    <uses-feature android:glEsVersion="0x00030000" android:required="true" />
+    <!-- iOS nav voice (IosNavView): Android 11+ package visibility needs this to find the text-to-speech engine. -->
+    <queries>
+        <intent><action android:name="android.intent.action.TTS_SERVICE" /></intent>
+    </queries>
+    <application android:name=".RendererApp" android:label="Native Map" android:largeHeap="true" android:theme="@android:style/Theme.Material.Light.NoActionBar">
+        <activity android:name=".MapActivity" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+        <service android:name=".NavService" android:exported="false" android:foregroundServiceType="location" />
+    </application>
+</manifest>

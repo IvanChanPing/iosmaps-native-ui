@@ -1,0 +1,12 @@
+# iosmaps-rea Baseline Profile for the app's OWN code (2026-12-05).
+# Why: user trace 2026-12-05 07:56 (perfsession/runs/user-20261205-0756) showed 168 "JIT compiling ... (kind=Baseline)"
+# slices for our place-card / home-card code DURING the slowest frames (Compose:recompose 7-20 ms self time), and the
+# merged release profile had 5369 library rules but 0 for com/iosmaps/rea. Rule syntax + wildcard form from
+# developer.android.com/topic/performance/baselineprofiles/manually-create-measure ("HSPLandroidx/compose/ui/layout/**->**(**)**").
+# Note: on a sideloaded APK ProfileInstaller only ENQUEUES the profile; ART compiles it at the next background dexopt
+# (device idle + charging) or when `cmd package compile -m speed-profile -f com.iosmaps.rea` is run.
+HSPLcom/iosmaps/rea/**->**(**)**
+HSPLcom/example/applemaps/**->**(**)**
+HSPLstreetlevel/**->**(**)**
+Lcom/iosmaps/rea/**;
+Lcom/example/applemaps/**;

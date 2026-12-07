@@ -1,0 +1,9 @@
+build/
+.gradle/
+local.properties
+app/build/
+logs/
+backups/*.tgz
+.kotlin/
+*.apk
+.hk-checkpoints/

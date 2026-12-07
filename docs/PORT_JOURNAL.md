@@ -1,0 +1,49 @@
+# iosmaps-native-ui — port journal
+
+## CURRENT STATE / NEXT STEP (2026-12-07)
+- GOAL: new PUBLIC GitHub repo (IvanChanPing/iosmaps-native-ui) = session 1's iosmaps-rea Compose UI
+  (search, place card, directions, profile, home sheets) running on session 2's native renderer map
+  (iosmaps-native-test renderer-core/android-demo). Turn-by-turn = session 2's native nav (IosNavView/NavEngine/NavVoice).
+- USER DECISIONS (2026-12-07): nav = session 2 native nav; repo = PUBLIC GitHub; base = WAIT until session 2's build is green.
+- USER 2026-12-07 (2nd msg, terse: "small layer on the native map that provides them / Do las / An base it on rea"). Read as:
+  (a) the map layer (camera-to-latlng, projection, padding, pins, route lines, tap/camera callbacks) is built LAST;
+  (b) build the repo starting from iosmaps-rea (the UI app) and swap its map host to the native renderer;
+  (c) model the layer's behaviour on REA findings of iOS Maps/VectorKit (use the running retained REA sessions, never one-shot), NOT on Google Map API semantics.
+  ORDER: 1 copy iosmaps-rea app -> 2 add renderer-core (green commit) -> 3 remove Nav SDK + wire native nav -> 4 map layer from REA (last) -> 5 build, secret scan, push.
+- 2026-12-07 ~13:05 STEP 1+2 DONE (files only, not built, not committed): git init (branch main) in this folder;
+  iosmaps-rea a5fb7aa imported via git archive minus backups/ and *.apk; renderer-core @ 1bc6866 imported byte-identical;
+  new :map library module (map/build.gradle.kts + map/src/main/AndroidManifest.xml) reads renderer sources in place,
+  no launcher; root build.gradle.kts += com.android.library; settings += :map; local.properties = sdk.dir only (gitignored).
+  CONFLICTS FOUND (step 3 work): com.iosmaps.rea.flyover.{AppleFlyoverSource,FlyoverRules,HwAtlasDecoder,R3dCodec} exist in
+  BOTH modules (AppleFlyoverSource/HwAtlasDecoder diverged) -> plan: drop rea's copies + Google-map FlyoverTileOverlay/
+  FlyoverOverlayView, use :map's; NavService notification opens upstream MapActivity; RendererApp's DiagLog.init must move
+  into IosMapsApp.
+  BLOCKERS -> asked user: (a) app/src/main/res/font/sf_ui_original.ttf = Apple SFUI.ttf from iOS (redistribution) in a public
+  repo; (b) box address hardcoded in 8 rea files/58 hits (renderer-core already has it in 3 files, already public);
+  (c) local build unsafe: ~1 GB RAM free + another session's Gradle daemon (pid 50824) -> prefer GitHub Actions build.
+- STATUS (superseded): waiting. Session 2 (session_01MDqRVU4ZD5BBYZtiRwxTPk) was asked to message this session
+  (porting session = session_01MDqRVRqboEB2EJPFVbo12z) when renderer-core builds green.
+- NEXT: when green -> copy renderer-core at that commit + iosmaps-rea app UI into this folder, write MapHost adapter, build.
+
+## Sources (VERIFIED 2026-12-07)
+- UI source: worktree /mnt/HC_Volume_105518598/agent-work/worktrees/iosmaps-android-5zer-splat-shading
+  (branch claude/5zer-splat-shading, a5fb7aa; repo projects/iosmaps-rea/android), pkg com.iosmaps.rea, ~15.9k lines Kotlin/Compose.
+- Map source: worktree /mnt/HC_Volume_105518598/agent-work/worktrees/iosmaps-nav-screens (github IvanChanPing/iosmaps-native-test,
+  branch claude/nav-screens, HEAD 5233451 at check), renderer-core/android-demo, pkg com.iosmaps.renderer.demo, Java.
+  SUPERSEDED 12:45 UTC (msg from session 2): the protobuf error came from a plain-javac check without Gradle deps, NOT a real break.
+  CI (build-native-test-apk.yml): last GREEN = 67c0901 (run 47821230166) and 5eabd13. 71af1b5 failed (missing GLES30 import);
+  fix 1bc6866, CI run 47822909038 in progress; session 2 will message the green hash. Base = that hash (fallback 67c0901).
+
+## Coupling map (VERIFIED by grep 2026-12-07)
+- Google map calls live almost entirely in MainActivity.kt: cameraPosition x14, animateCamera x7, projection x4,
+  moveCamera x3, mapType x3, addMarker x3, addPolyline x2, isTrafficEnabled, setPadding, setMapStyle, uiSettings,
+  listeners (camera move/start/idle, marker/poi/polyline click, long-click). Also MainScreen.setPadding,
+  ResultPinMotion.addMarker, FlyoverTileOverlay/FlyoverOverlayView projection+cameraPosition, NavigationSession (Nav SDK).
+- Nav SDK files (NavigationSession, NavLayout, layoutcustomization imports) get DROPPED -> replaced by native IosNavView.
+- NativeMapView public API today: zoomAt, resetCamera, save/restoreCamera, refreshVisible, pitch(), mode()/setMode,
+  setAppleColors, setResourceLoading, setTileStore, setRenderErrorListener. MISSING for the port: lat/lng camera move/animate,
+  projection (latlng<->screen), padding, markers/pins, polylines, tap/long-press/camera listeners -> must be added as a MapHost adapter.
+
+## Public-repo hazards
+- iosmaps-rea local.properties holds MAPS_API_KEY (AIza...) -> never commit local.properties; .gitignore it; scan for AIza before push.
+- Strip Claude co-author trailer before push (github rule).
