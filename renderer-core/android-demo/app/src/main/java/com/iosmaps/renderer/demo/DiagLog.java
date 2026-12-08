@@ -11,7 +11,8 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 
 /**
- * DiagLog — DEBUG-ONLY performance trace for the tile loader and renderer (Claude 2026-12-01).
+ * DiagLog — renderer performance trace. An embedded app may own export through setDiagnostics;
+ * the standalone uploader described below remains debug-only.
  * What it is: a bounded in-memory queue of "DBG/perf" lines, POSTed every 3 s to the box collector
  * via a private build-configured HTTPS endpoint so the developer reads the trace
  * without the user forwarding anything. Lines also go to logcat under tag DBG/perf.
@@ -22,6 +23,10 @@ import java.util.ArrayDeque;
 final class DiagLog {
     private static final String ENDPOINT = BuildConfig.DIAGNOSTIC_URL;
     private static volatile boolean enabled;
+    // Application-owned logger/exporter; no Activity reference, extra queue or transport in this library.
+    private static volatile java.util.function.Consumer<String> diagnostics;
+    static void setDiagnostics(java.util.function.Consumer<String> value) { diagnostics = value; }
+    static boolean hasDiagnostics() { return diagnostics != null; }
     private static final int MAX_QUEUE = 3000, MAX_LINE = 600;
     private static final int MAX_FRAME_LINE = 8192, MAX_QUEUE_CHARS = MAX_QUEUE * MAX_LINE;
     // 64KiB payload plus a bounded recovery line stays below the collector's verified 128KiB ceiling.
@@ -57,6 +62,9 @@ final class DiagLog {
      *  keep the old 3000*600 bound. Logcat may truncate independently; uploader sends the retained complete line.
      *  Verification: source/parse review only; no Android build or runtime was requested. */
     static void log(String line) {
+        // Wrapper diagnostics obey the app's own enablement and SDK batching, including non-debug builds.
+        java.util.function.Consumer<String> sink = diagnostics;
+        if (sink != null) { sink.accept(line); return; }
         if (!enabled) return;
         String text = String.format(java.util.Locale.US, "%.3f %s", (System.nanoTime() - START) / 1e9, line);
         int limit = line.startsWith("flyover frame ") ? MAX_FRAME_LINE : MAX_LINE;

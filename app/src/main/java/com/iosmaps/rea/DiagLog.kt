@@ -23,9 +23,9 @@ object DiagLog {
         l.logRecordBuilder().setSeverity(Severity.INFO).setBody(msg.take(2000)).emit()
     }
 
-    /** Purpose: bridge sampled map draw/frame witnesses into this existing auto-uploaded OTel logger.
+    /** Purpose: bridge renderer logs and sampled map witnesses into this existing auto-uploaded OTel logger.
      * Invocation: unchanged MainActivity.onCreate init call, after the diagnostics switch is loaded.
-     * Contract: :map delivers on UI and owns sampling; this logger still owns enablement, batching and export.
+     * Contract: renderer callers own their threads/sampling; each call emits a fresh SDK record. This logger owns enablement, batching and export.
      * Verification: source wiring and Java/Kotlin SAM signature review; collector receipt is runtime acceptance. */
     fun init(c: android.content.Context) {
         com.iosmaps.renderer.demo.NativeMapHost.setMarkerDiagnostics { post(it) }

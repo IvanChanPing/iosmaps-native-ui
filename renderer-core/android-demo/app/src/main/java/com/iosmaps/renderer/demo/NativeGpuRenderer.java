@@ -183,6 +183,9 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
     // Failure is visible in the host's existing status label, with no silent fallback.
     // Verification: AOSP lifecycle source reviewed; Android lifecycle test pending.
     @Override public void onSurfaceCreated(GL10 gl, EGLConfig config) {
+        // DiagLog plus the wrapper's existing bounded OTel bridge; never treat an EGL surface resize as context loss.
+        NavGlLayer.trace("mapContextCreated surface=" + surfaceGeneration + " oldGpuTiles=" + cache.size()
+                + " oldGpuBytes=" + gpuBytes + " cpuSceneTiles=" + (scene == null ? 0 : scene.tiles.length));
         abandon(); failed = false; surfaceGeneration++;
         glass.contextLost();
         nav.contextLost();
@@ -562,14 +565,18 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             holdReleased = false; holdComplete = false; perfHoldTargets++;
         }
         double holdMs = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_SCENE_HOLD_MS", 1500d);
+        // Ancestors cover missing detail: upload them before resolved exact/child tiles and required detail.
+        // Every required key in this viewport has one ideal level; larger source span means a coarser tile.
+        double exactSpan = incoming.required.length == 0 ? Double.POSITIVE_INFINITY : incoming.required[0].span;
+        boolean drawsReady = true;
+        for (Tile t : incoming.tiles) if (t.span > exactSpan && !prepare(t, incoming)) drawsReady = false;
+        for (Tile t : incoming.tiles) if (t.span <= exactSpan && !prepare(t, incoming)) drawsReady = false;
         java.util.ArrayList<Tile> waiting = new java.util.ArrayList<>();
         for (Tile t : incoming.required) {
             if (t.geometry == null) { waiting.add(t); perfHoldDataWaitTiles++; }
             else if (!prepare(t, incoming)) { waiting.add(t); perfHoldGpuWaitTiles++; }
         }
         perfHoldWaitTiles += waiting.size();
-        boolean drawsReady = true;
-        for (Tile t : incoming.tiles) if (!prepare(t, incoming)) drawsReady = false;
         if (waiting.isEmpty() && drawsReady && (transitionFrom == null || sameTiles(complete, incoming.tiles))) {
             if (!sameTiles(complete, incoming.tiles) && complete != null && sceneFadeEnabled && !holdReleased) {
                 transitionFrom = heldTiles(incoming); transitionStart = now; perfSceneFades++;
@@ -1248,7 +1255,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
                     + " wallTotalUs=" + perfLabelNanos / 1000 + " wallMaxUs=" + perfLabelMax / 1000
                     + " redrawRequests=" + perfLabelAgain);
             perfLabelNanos = perfLabelMax = perfLabelAgain = 0;
-            DiagLog.log(String.format(java.util.Locale.US,
+            NavGlLayer.trace(String.format(java.util.Locale.US,
                     "gl frames=%d holdFrames=%d holdSwitches=%d holdTimeouts=%d holdNoCover=%d"
                     + " holdWaitTiles=%d holdDataWaitTiles=%d holdGpuWaitTiles=%d holdTargets=%d sceneFades=%d"
                     + " avgMs=%.2f maxMs=%.2f tiles/f=%.1f direct/f=%.0f stencil/f=%.0f gpuCache=%d gpuMB=%d javaHeapMB=%d deferred=%d"

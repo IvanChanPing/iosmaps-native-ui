@@ -101,7 +101,8 @@ final class NavGlLayer {
 
     /** Purpose: route bounded map-frame evidence through the host app's existing DiagLog uploader.
      * Invocation: NativeMapHost.setMarkerDiagnostics; app DiagLog.init installs its existing post function.
-     * Contract: sampled on GL, delivered by the main looper; no network work in a frame and no second collector.
+     * Contract: sampled on GL; a registered renderer sink owns SDK export on the caller thread.
+     * Without that sink, retain the latest-only main-looper bridge. No network work in a frame or second collector.
      * Verification: source wiring; actual collector receipt is part of the diagnostic-device run. */
     private static volatile java.util.function.Consumer<String> diagnostics;
     static void setDiagnostics(java.util.function.Consumer<String> value) { diagnostics = value; }
@@ -127,7 +128,7 @@ final class NavGlLayer {
     }
     static void trace(String line) {
         DiagLog.log(line);
-        if (diagnostics == null) return;
+        if (DiagLog.hasDiagnostics() || diagnostics == null) return; // the app exporter already received this record
         diagnosticLine.set(line); // latest-only: a stalled UI cannot accumulate frame-summary callbacks
         scheduleDiagnostic();
     }
@@ -629,6 +630,8 @@ final class NavGlLayer {
                     groundScreen[0], groundScreen[1], groundScreen[2], groundScreen[3],
                     groundScreen[4], groundScreen[5], groundScreen[6], groundScreen[7],
                     groundQuad[3], groundQuad[10], groundQuad[17], groundQuad[24], opacity);
+            groundDiagnostic += " imagePx=" + m.image.getWidth() + "x" + m.image.getHeight()
+                    + " pitchDeg=" + Math.toDegrees(s.pitch) + " unit=" + s.unit;
         }
         if (collectHits != null && m.clickable && m.id != 0 && hitReady) {
             collectHits.add(new Hit(m.id, true, new float[]{groundScreen[0], groundScreen[1],

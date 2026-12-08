@@ -83,6 +83,8 @@ public final class TileStore {
     private final Map<TileKey, TileRetryPolicy> failures = new HashMap<>();
     private final Map<TileKey, TileRetryPolicy> placeFailures = new HashMap<>();
     private volatile java.util.Set<TileKey> visibleSnapshot = java.util.Collections.emptySet();
+    // UI-owned coverage priority, separate from exact-visible names and SceneDemand membership.
+    private java.util.Set<TileKey> coverageSnapshot = java.util.Collections.emptySet();
     private boolean placeInFlight;
     private Map<TileKey, NativeMapGeometry> pinned = new HashMap<>();
     private List<TileKey> sceneKeys = new ArrayList<>();
@@ -227,6 +229,15 @@ public final class TileStore {
         admission.retain(wantedSnapshot);
         visibleWanted = new ArrayList<>(visible);
         visibleSnapshot = java.util.Collections.unmodifiableSet(new java.util.HashSet<>(visible));
+        // Only the coarsest already-planned ancestor tier is coverage-critical. Do not promote borders/names.
+        int coverageZoom = visible.isEmpty() ? -1 : visible.get(0).z;
+        for (TileKey key : keys) if (coverageZoom >= 0) coverageZoom = Math.min(coverageZoom, key.z);
+        java.util.Set<TileKey> coverage = new java.util.HashSet<>();
+        if (!visible.isEmpty() && coverageZoom < visible.get(0).z)
+            for (TileKey key : keys) if (key.z == coverageZoom) coverage.add(key);
+        if (!coverage.equals(coverageSnapshot)) NavGlLayer.trace("coverageDemand level=" + coverageZoom
+                + " keys=" + coverage.size() + " exact=" + visible.size() + " budget=" + cache.maxSize());
+        coverageSnapshot = java.util.Collections.unmodifiableSet(coverage);
         failures.keySet().retainAll(wantedSnapshot);
         placeFailures.keySet().retainAll(visibleSnapshot);
         source.cancelObsolete();
@@ -304,8 +315,13 @@ public final class TileStore {
     private boolean publish(TileKey key, NativeMapGeometry result) {
         if (!wantedSnapshot.contains(key)) return false;
         admission.remember(key, result.byteSize());
-        if (!visibleSnapshot.contains(key) && (memoryPressure > 0 || !admittedKeys(key, result).contains(key))) return false;
-        if (visibleSnapshot.contains(key) || pinned.containsKey(key)) pinned.put(key, result);
+        boolean coverage = coverageSnapshot.contains(key);
+        if (!visibleSnapshot.contains(key)
+                && ((!coverage && memoryPressure > 0) || !admittedKeys(key, result).contains(key))) return false;
+        // Pin admitted stand-ins before LruCache.put can evict them, just as for exact visible geometry.
+        if (visibleSnapshot.contains(key) || coverage || pinned.containsKey(key)) pinned.put(key, result);
+        if (coverage) NavGlLayer.trace("coverageReady key=" + key.z + "/" + key.x + "/" + key.y
+                + " bytes=" + result.byteSize() + " pressure=" + memoryPressure + " budget=" + cache.maxSize());
         cache.put(key, result);
         dataGeneration++;
         return true;
@@ -345,8 +361,10 @@ public final class TileStore {
         for (TileKey key : wanted) {
             if (inFlight.size() >= (memoryPressure == 2 ? 2 : WORKERS)) break;
             boolean isVisible = visibleSnapshot.contains(key);
-            if (!isVisible && memoryPressure > 0) { prefetchHeld++; continue; }   // low memory: visible tiles only
-            if (!isVisible && idleMs > 0 && (visiblePending || sinceChange < idleMs)) {
+            boolean isCoverage = coverageSnapshot.contains(key);
+            // Essential coarse coverage still passes measured admission below, even while detail moves/loads.
+            if (!isVisible && !isCoverage && memoryPressure > 0) { prefetchHeld++; continue; }
+            if (!isVisible && !isCoverage && idleMs > 0 && (visiblePending || sinceChange < idleMs)) {
                 // Hold all non-visible keys; a visible completion re-pumps, motion ending is a timed re-pump.
                 prefetchHeld++;
                 if (!visiblePending) wait = Math.min(wait, idleMs - sinceChange);
@@ -493,6 +511,7 @@ public final class TileStore {
         closed = true;
         main.removeCallbacksAndMessages(null);
         wantedSnapshot = java.util.Collections.emptySet(); visibleSnapshot = java.util.Collections.emptySet();
+        coverageSnapshot = java.util.Collections.emptySet();
         source.close(); worker.shutdownNow(); placeWorker.shutdownNow();
         cache.evictAll(); pinned.clear(); wanted.clear(); failures.clear(); placeFailures.clear();
         diagnosticEvicted.clear();

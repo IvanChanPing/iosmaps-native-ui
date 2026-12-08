@@ -84,7 +84,8 @@ public final class NativeMapView extends GLSurfaceView {
         }));
         setEGLContextClientVersion(3);
         setEGLConfigChooser(NativeGpuRenderer::choose);
-        setPreserveEGLContextOnPause(false);
+        // Keep resident GL resources across transient Activity pauses; real context loss still recreates them.
+        setPreserveEGLContextOnPause(true);
         setRenderer(gpu);
         gpu.setRenderAgain(this::requestRender);   // upload-budget follow-up frames (GLSurfaceView.requestRender is thread-safe)
         setRenderMode(RENDERMODE_WHEN_DIRTY);
@@ -325,6 +326,11 @@ public final class NativeMapView extends GLSurfaceView {
                     if (!primary.contains(key)) primary.add(key);
                 }
             }
+            // Coverage first: the existing coarsest tier must not queue behind the detail it covers.
+            // Stable ordering retains center-first detail and keeps the sharper ancestor/border speculative.
+            final int coverageZoom = tiles.levelFor(z - 4);
+            if (coverageZoom < z) primary.sort((a, b) -> Integer.compare(
+                    a.z == coverageZoom ? 0 : 1, b.z == coverageZoom ? 0 : 1));
             tiles.update(TileRequestPlan.withBorder(primary, z, left, right, top, bottom,
                     centerX, centerY, span, tiles.requestCapacity()), visibleKeys);
             List<TileKey> requests = new ArrayList<>();
@@ -375,7 +381,13 @@ public final class NativeMapView extends GLSurfaceView {
     private long traceWindow; private int traceFrames, traceBlankFrames, traceMaxBlank;
     private void tracePerf(int z, int visibleCount, List<TileStore.DrawTile> coverage) {
         boolean[] covered = new boolean[visibleCount];
-        for (TileStore.DrawTile draw : coverage) if (draw.request < visibleCount) covered[draw.request] = true;
+        int exactDraws = 0, parentDraws = 0, childDraws = 0;
+        for (TileStore.DrawTile draw : coverage) {
+            if (draw.request < visibleCount) covered[draw.request] = true;
+            if (draw.key.z == coverageLevel) exactDraws++;
+            else if (draw.key.z < coverageLevel) parentDraws++;
+            else childDraws++;
+        }
         int blank = 0;
         for (boolean c : covered) if (!c) blank++;
         traceFrames++;
@@ -384,8 +396,10 @@ public final class NativeMapView extends GLSurfaceView {
         long now = android.os.SystemClock.uptimeMillis();
         if (traceWindow == 0) traceWindow = now;
         if (now - traceWindow >= 1000) {
-            DiagLog.log("view z=" + z + " zoom=" + zoom + " refreshes=" + traceFrames + " blankRefreshes=" + traceBlankFrames
+            NavGlLayer.trace("view z=" + z + " zoom=" + zoom + " refreshes=" + traceFrames + " blankRefreshes=" + traceBlankFrames
                     + " maxBlankTiles=" + traceMaxBlank + "/" + visibleCount
+                    + " pitchDeg=" + Math.toDegrees(pitch) + " bounds=" + coverageLeft + "," + coverageTop + ":" + coverageRight + "," + coverageBottom
+                    + " drawsExactParentChild=" + exactDraws + "/" + parentDraws + "/" + childDraws
                     + String.format(java.util.Locale.US, " uiAvgMs=%.2f uiMaxMs=%.2f",
                     uiNanosSum / 1e6 / Math.max(1, traceFrames), uiNanosMax / 1e6) + thermalDiag());
             traceWindow = now; traceFrames = traceBlankFrames = traceMaxBlank = 0; uiNanosSum = uiNanosMax = 0;

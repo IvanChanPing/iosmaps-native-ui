@@ -1,5 +1,7 @@
 # Changelog
 
+- 2026-12-08 UTC — Map loading fixes: starting a screen recording (or any short pause) no longer wipes the map and reloads it. When you zoom out, a blurry overview of the new area now loads first instead of leaving blank patches while street detail loads. The map also logs what it is loading so these gaps can be measured.
+
 - 2026-12-08 UTC — Fixed: picking an address from the search suggestions dropped the pin in the wrong spot (up to a few blocks away). The app now looks up the exact building before showing the pin; this also applies to Add Stop.
 
 - 2026-12-08 UTC — Search now uses Apple's (iOS Maps) place search instead of Google's, so it works without a Google key: typing suggestions (addresses, businesses, "Search Nearby"), full search, Search Here, and Add Stop. Place cards show name, address, category, phone and website; photos, ratings and hours are hidden for now.

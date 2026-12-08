@@ -139,8 +139,14 @@ public final class NativeMapHost extends FrameLayout {
         });
         map.setTileStore(tiles);
     }
-    public void onResume() { map.onResume(); map.refreshVisible(); }
-    public void onPause() { cancelAnimation(true); markers.cancelPick(); map.onPause(); }
+    public void onResume() {
+        NavGlLayer.trace("mapLifecycle resume preserve=" + map.getPreserveEGLContextOnPause());
+        map.onResume(); map.refreshVisible();
+    }
+    public void onPause() {
+        NavGlLayer.trace("mapLifecycle pause preserve=" + map.getPreserveEGLContextOnPause());
+        cancelAnimation(true); markers.cancelPick(); map.onPause();
+    }
     public void saveCamera(Bundle state) { map.saveCamera(state); }
     public void restoreCamera(Bundle state) { map.restoreCamera(state); }
     /** Releases tile work; does not end a live NavSession trip (same split as MapActivity.onDestroy). */
@@ -303,9 +309,13 @@ public final class NativeMapHost extends FrameLayout {
 
     /** Purpose: let the app's existing DiagLog uploader receive sampled frame/camera evidence.
      * Invocation: app DiagLog.init; marker/artwork callers are unchanged.
-     * Contract: no dependency from :map to :app, delivery on UI, null removes the sink.
+     * Contract: no dependency from :map to :app; renderer logs use their owner threads and the app's SDK exporter.
+     * Null restores standalone logging. The callback must be thread-safe/nonblocking and retain no Activity.
      * Verification: startup/source wiring; collector receipt requires a diagnostics-enabled run. */
-    public static void setMarkerDiagnostics(java.util.function.Consumer<String> sink) { NavGlLayer.setDiagnostics(sink); }
+    public static void setMarkerDiagnostics(java.util.function.Consumer<String> sink) {
+        DiagLog.setDiagnostics(sink);
+        NavGlLayer.setDiagnostics(sink);
+    }
 
     /** UI rule notification for browse artwork; the overlay owns observation, null removes the callback.
      * Host release clears it; app work remains lifecycle-owned and never executes on GL. */
