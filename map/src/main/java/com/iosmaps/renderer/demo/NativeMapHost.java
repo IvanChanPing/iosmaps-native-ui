@@ -18,7 +18,7 @@ import android.widget.FrameLayout;
  *
  * Lives in package com.iosmaps.renderer.demo inside :map's own sources because the renderer members it needs
  * (setNavCamera, latLngToScreen, screenToLatLng, zoomValue, bearingRad, listeners, NavMapOverlay) are package-private,
- * and renderer-core must stay byte-identical to upstream iosmaps-native-test.
+ * while the shared renderer now also owns same-frame browse composition through NavGlLayer.
  *
  * Units (same as Google's camera so UI call sites keep their meaning):
  *   zoom   = Google-style zoom level; native scale = density * 2^(zoom - 13) (native world = 2^21 * scale px, Google world
@@ -95,8 +95,7 @@ public final class NativeMapHost extends FrameLayout {
         density = context.getResources().getDisplayMetrics().density;
         map = new NativeMapView(context);
         addView(map, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
-        markers = new NativeMarkerLayer(context, map);   // slice 2 browse pins: above the map, below the nav overlay
-        addView(markers, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
+        markers = new NativeMarkerLayer(context, map);   // nondrawing model facade; browse pixels belong to map GL
         overlay = new NavMapOverlay(context, map);   // draws only; touches fall through to the map (MapActivity contract)
         addView(overlay, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
         overlay.setOnCamera(this::onCameraPublished);   // the overlay owns map.setCameraListener and forwards it here
@@ -105,21 +104,17 @@ public final class NativeMapHost extends FrameLayout {
         tapDetector = new GestureDetector(context, new GestureDetector.SimpleOnGestureListener() {
             @Override public boolean onDown(MotionEvent e) { return true; }
             @Override public boolean onSingleTapConfirmed(MotionEvent e) {
-                // Google semantics: a tap on a marker goes to the marker listener and never also to the map tap.
-                NativeMarkerLayer.Marker hit = markers.hit(e.getX(), e.getY());
-                if (hit != null) {
-                    DiagLog.log("host marker tap title=" + hit.getTitle());
-                    if (markerClickListener != null) markerClickListener.onMarkerClick(hit);
-                    return true;
-                }
-                // Slice 3a: then the topmost clickable route line (Google OnPolylineClick), still never also a map tap.
-                NativeMarkerLayer.Polyline line = markers.hitPolyline(e.getX(), e.getY());
-                if (line != null) {
-                    DiagLog.log("host polyline tap tag=" + line.getTag());
-                    if (polylineClickListener != null) polylineClickListener.onPolylineClick(line);
-                    return true;
-                }
-                if (tapListener != null) tapListener.onTap(e.getX(), e.getY());
+                // Preserve marker -> preview line -> map precedence, using geometry from one requested GL draw.
+                final float hostX = e.getX(), hostY = e.getY(); // never retain the recycled MotionEvent in a callback
+                markers.pick(hostX - map.getLeft(), hostY - map.getTop(), (hit, line) -> {
+                    if (hit != null) {
+                        DiagLog.log("host marker tap title=" + hit.getTitle());
+                        if (markerClickListener != null) markerClickListener.onMarkerClick(hit);
+                    } else if (line != null) {
+                        DiagLog.log("host polyline tap tag=" + line.getTag());
+                        if (polylineClickListener != null) polylineClickListener.onPolylineClick(line);
+                    } else if (tapListener != null) tapListener.onTap(hostX, hostY);
+                });
                 return true;
             }
         });
@@ -145,12 +140,12 @@ public final class NativeMapHost extends FrameLayout {
         map.setTileStore(tiles);
     }
     public void onResume() { map.onResume(); map.refreshVisible(); }
-    public void onPause() { cancelAnimation(true); map.onPause(); }
+    public void onPause() { cancelAnimation(true); markers.cancelPick(); map.onPause(); }
     public void saveCamera(Bundle state) { map.saveCamera(state); }
     public void restoreCamera(Bundle state) { map.restoreCamera(state); }
     /** Releases tile work; does not end a live NavSession trip (same split as MapActivity.onDestroy). */
     public void release() {
-        cancelAnimation(true);
+        cancelAnimation(true); cancelBrowseFade(); markers.release();
         navView.release();   // MapActivity.onDestroy: stops TTS/clock; a LIVE trip keeps running in NavService
         reinstallCameraHook();
         if (tiles != null) { tiles.close(); tiles = null; }
@@ -218,20 +213,49 @@ public final class NativeMapHost extends FrameLayout {
         // User 2026-12-07 "Pins disappear in nav": browse pins and Directions preview lines (all on NativeMarkerLayer)
         // hide for the whole trip, incl. resume after Activity recreation; endNavigationFromView shows them again.
         // User 2026-12-07 "the blue line drawn in the Directions card should seamlessly transition to the blue nav line":
-        // the nav route line (NavGlLayer, inside the GL map) is already drawn underneath this View, so the preview layer
-        // fades out over it instead of vanishing. 0.45 s ease-in-out = iOS ModeTransitionController.transitionDuration
+        // the nav route line is drawn first in map GL, then the browse channel fades out over it instead of vanishing. 0.45 s ease-in-out = iOS ModeTransitionController.transitionDuration
         // (REA Maps 24B156, memory reference_ios_nav_entry_transition_045s). With the picked route handed to the trip
         // (startNavigation routes+picked) both lines share one geometry, so only the line style changes.
         markers.setTappable(false);
-        markers.animate().cancel();
-        if (markers.getVisibility() == View.VISIBLE && markers.getAlpha() > 0f) {
-            markers.animate().alpha(0f).setDuration(NAV_PREVIEW_FADE_MS).setInterpolator(IosNavView.IOS_EASE_IN_OUT)
-                    .withEndAction(() -> { if (isNavigating()) markers.setVisibility(View.GONE); }).start();
-        } else markers.setVisibility(View.GONE);
+        fadeBrowseOut();
         if (!s.stepsOnly) enterNavMap();   // Steps mode stays on the flat map (rc1 simrc-0037)
         navView.startLive(s, overlay);
         reinstallCameraHook();   // startLive replaced the overlay's single camera slot with the compass redraw
         DiagLog.log("host nav attach dest=" + s.destName + " steps=" + s.stepsOnly);
+    }
+
+    /** Purpose: carry the existing 450 ms preview fade into GL group opacity without changing marker alpha.
+     * Invocation: attachLive/end/release. Contract: explicit duration/easing; each update publishes alpha via the
+     * model facade. A generation prevents canceled older fade completions from hiding a newer browse state.
+     * Visual: navigation beneath the fading preview, with the existing iOS ease-in-out curve.
+     * Verification: publication/lifecycle source review; device transition acceptance is separate. */
+    private android.animation.ValueAnimator browseFade;
+    private long browseFadeGeneration;
+    private void cancelBrowseFade() {
+        browseFadeGeneration++;
+        android.animation.ValueAnimator old = browseFade; browseFade = null;
+        if (old != null) old.cancel();
+    }
+    private void fadeBrowseOut() {
+        cancelBrowseFade();
+        if (markers.getVisibility() != View.VISIBLE || markers.getAlpha() <= 0f) {
+            markers.setVisibility(View.GONE); return;
+        }
+        final long generation = browseFadeGeneration;
+        android.animation.ValueAnimator fade = android.animation.ValueAnimator.ofFloat(markers.getAlpha(), 0f);
+        browseFade = fade;
+        fade.setDuration(NAV_PREVIEW_FADE_MS); fade.setInterpolator(IosNavView.IOS_EASE_IN_OUT);
+        fade.addUpdateListener(value -> {
+            if (generation == browseFadeGeneration) markers.setAlpha((Float) value.getAnimatedValue());
+        });
+        fade.addListener(new android.animation.AnimatorListenerAdapter() {
+            @Override public void onAnimationEnd(android.animation.Animator animation) {
+                if (generation != browseFadeGeneration) return;
+                browseFade = null;
+                if (isNavigating()) markers.setVisibility(View.GONE);
+            }
+        });
+        fade.start();
     }
 
     private void endNavigationFromView() {
@@ -241,7 +265,7 @@ public final class NativeMapHost extends FrameLayout {
         leaveNavMap();
         overlay.setDroppedPin(null);
         IosNavView.fade(navView, false);
-        markers.animate().cancel();
+        cancelBrowseFade();
         markers.setAlpha(1f); markers.setVisibility(View.VISIBLE); markers.setTappable(true);   // browse pins/routes back after End Route
         DiagLog.log("host nav ended dest=" + (ended == null ? "demo" : ended.destName));
         if (navigationEndListener != null) {
@@ -276,6 +300,12 @@ public final class NativeMapHost extends FrameLayout {
 
     // ---------------------------------------------------------------- listeners
 
+    /** Purpose: let the app's existing DiagLog uploader receive sampled frame/camera evidence.
+     * Invocation: app DiagLog.init; marker/artwork callers are unchanged.
+     * Contract: no dependency from :map to :app, delivery on UI, null removes the sink.
+     * Verification: startup/source wiring; collector receipt requires a diagnostics-enabled run. */
+    public static void setMarkerDiagnostics(java.util.function.Consumer<String> sink) { NavGlLayer.setDiagnostics(sink); }
+
     public void setCameraListener(CameraListener l) { cameraListener = l; }
     public void setLongPressListener(LongPressListener l) { longPressListener = l; }
     public void setTapListener(TapListener l) { tapListener = l; }
@@ -293,6 +323,7 @@ public final class NativeMapHost extends FrameLayout {
         int a = ev.getActionMasked();
         if (a == MotionEvent.ACTION_DOWN) {
             fingerDown = true; touchedSinceIdle = true;
+            markers.cancelPick(); // a new gesture invalidates a prior confirmed-tap callback
             cancelAnimation(true);   // a touch interrupts a programmatic move, like an iOS gesture interrupting VKAnimation
             if (userTouchListener != null) userTouchListener.run();
         } else if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL) {

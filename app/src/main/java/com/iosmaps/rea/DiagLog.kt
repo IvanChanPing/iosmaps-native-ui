@@ -23,8 +23,13 @@ object DiagLog {
         l.logRecordBuilder().setSeverity(Severity.INFO).setBody(msg.take(2000)).emit()
     }
 
-    /** Kept for callers; the agent owns buffering now. */
-    fun init(c: android.content.Context) {}
+    /** Purpose: bridge sampled map draw/frame witnesses into this existing auto-uploaded OTel logger.
+     * Invocation: unchanged MainActivity.onCreate init call, after the diagnostics switch is loaded.
+     * Contract: :map delivers on UI and owns sampling; this logger still owns enablement, batching and export.
+     * Verification: source wiring and Java/Kotlin SAM signature review; collector receipt is runtime acceptance. */
+    fun init(c: android.content.Context) {
+        com.iosmaps.renderer.demo.NativeMapHost.setMarkerDiagnostics { post(it) }
+    }
     fun spill() {}
     fun pending(): List<String> = emptyList()
     fun sendNow(body: String) { post(body) }

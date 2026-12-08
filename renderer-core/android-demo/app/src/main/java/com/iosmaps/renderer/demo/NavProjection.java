@@ -11,6 +11,29 @@ final class NavProjection {
     static final double FOV_DEG = 30;
     private NavProjection() { }
 
+    /** Purpose: project a plane anchor with the exact native flat-pixel camera of the drawn frame.
+     * Invocation: GL overlay projection only; the analytic API remains the gesture compatibility path.
+     * Contract: subtract world centre in double precision, choose the nearest wrapped copy, then use
+     * column-major native clip coordinates. Clip depth/w, but retain offscreen anchors for overlapping
+     * billboards and strokes. Coordinates are physical viewport pixels; no extra density or padding.
+     * Verification: matrix/analytic arithmetic checks; device rendering is a separate acceptance step. */
+    static boolean projectMatrix(double lat, double lng, double centerX, double centerY, double unit,
+                                 float[] camera, int w, int h, float[] out) {
+        if (w <= 0 || h <= 0 || camera == null || camera.length != 16
+                || !Double.isFinite(lat) || !Double.isFinite(lng) || !(unit > 0)) return false;
+        double dx = worldX(lng) - centerX;
+        dx -= Math.floor((dx + 2048.0) / 4096.0) * 4096.0;
+        double x = dx * unit, y = -(worldY(lat) - centerY) * unit;
+        double cx = camera[0] * x + camera[4] * y + camera[12];
+        double cy = camera[1] * x + camera[5] * y + camera[13];
+        double cz = camera[2] * x + camera[6] * y + camera[14];
+        double cw = camera[3] * x + camera[7] * y + camera[15];
+        if (!(cw > 0) || cz < -cw || cz > cw) return false;
+        out[0] = (float) ((cx / cw + 1.0) * w * 0.5);
+        out[1] = (float) ((1.0 - cy / cw) * h * 0.5);
+        return Float.isFinite(out[0]) && Float.isFinite(out[1]);
+    }
+
     static double worldX(double lng) { return (lng + 180.0) / 360.0 * 4096.0; }
     static double worldY(double lat) {
         double s = Math.sin(Math.toRadians(Math.max(-85.0511, Math.min(85.0511, lat))));

@@ -2,38 +2,25 @@ package com.iosmaps.renderer.demo;
 
 import android.content.Context;
 import android.graphics.Bitmap;
-import android.graphics.Canvas;
-import android.graphics.Paint;
-import android.graphics.Path;
-import android.graphics.RectF;
+
 import android.view.View;
 
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.IdentityHashMap;
 import java.util.List;
 
 /**
- * Purpose: app-owned browse markers (search results, marked pin, favourites, Home/Work, route time labels) on the
- * native map, with the per-marker state the iosmaps-rea UI animates: position, bitmap, anchor, alpha, screen
- * rotation, z order, visibility, tag/title and hit testing.
- *
- * Why a View and not NavGlLayer (slice 2, 2026-12-07): NativeMapView has ONE NavGlLayer draw list and NavMapOverlay
- * already publishes it (it replaces the whole list on every nav update); NavGlLayer.Marker also has no alpha or
- * free screen rotation, and NativeMapView is final, so a second GL list would mean editing renderer-core (kept
- * byte-identical to upstream). This layer instead uses the same pattern as NavMapOverlay's own Canvas mode
- * (NAV_GL_LAYER=0): project every marker with NativeMapView.latLngToScreen and redraw on each camera publication.
- *
- * Invocation: NativeMapHost adds it above the map and below NavMapOverlay, invalidates it from onCameraPublished,
- * and asks hit() on a confirmed single tap before the map tap listener.
- * Contract: UI thread only. Bitmaps are drawn at their pixel size (density ignored, like Google fromBitmap) and are
- * never recycled by the layer. Marker rotation = clockwise degrees in screen space around the anchor (Google flat=false
- * semantics, which ResultPinMotion's captured sway uses). Invisible or removed markers are neither drawn nor hit;
- * alpha 0 markers are still hit (Google semantics; callers clear tags on retiring pins). Order = zIndex, then insertion.
- * Info window: only a flag is stored and logged; the iOS presentation of the selected-pin title is not yet read from
- * REA, so nothing is drawn for it (journal open item).
- * Known limit: a View redraws on the UI frame after the GL camera frame, so pins can trail the map by up to one frame
- * while panning (same as NavMapOverlay Canvas mode). Verification: javac/CI only; on-device drawing UNVERIFIED.
+ * Purpose: UI-owned browse pin/preview model and stable public Marker/Polyline handles.
+ * Invocation: NativeMapHost owns this nondrawing View facade; app artwork/animation callers are unchanged.
+ * Contract: UI thread setters coalesce one immutable browse publication through NativeMapView. Map, navigation,
+ * browse pins/lines and blue location bitmap draw in the same GL frame. Published bitmaps are never recycled.
+ * Visual: pixel-sized upright billboards, declared anchors, clockwise screen sway, per-marker and group alpha;
+ * lines below markers, then stable zIndex/insertion order within each category. Height remains z=0.
+ * Hit testing: the frame's exact quads/segments, stable handle IDs and current UI eligibility; alpha-zero markers
+ * remain clickable. Info-window API still stores/logs its flag only. Ground-disc and surface-height are deferred.
+ * Verification: literal-patch, syntax and geometry checks; device drawing/taps are separate acceptance work.
  */
 public final class NativeMarkerLayer extends View {
     public interface MarkerClickListener { boolean onMarkerClick(Marker marker); }
@@ -70,7 +57,7 @@ public final class NativeMarkerLayer extends View {
         /** My Location artwork draws normally but never intercepts pin/route taps.
          * Existing markers remain clickable by default; hit() alone consults this flag. */
         public boolean isClickable() { return clickable; }
-        public void setClickable(boolean c) { clickable = c; }
+        public void setClickable(boolean c) { clickable = c; layer.changed(false); }
         public Object getTag() { return tag; }
         public void setTag(Object t) { tag = t; }
         public String getTitle() { return title; }
@@ -88,8 +75,8 @@ public final class NativeMarkerLayer extends View {
 
     private final NativeMapView map;
     /**
-     * Slice 3a (2026-12-07): app-owned route polyline (Directions preview casing + stroke). Same reason as markers for
-     * living here instead of NavGlLayer. Contract (Google Polyline semantics the app relies on): geometry replaced per
+     * App-owned Directions preview casing/stroke handles; immutable geometry is published to the browse GL channel.
+     * Contract (Google Polyline semantics the app relies on): geometry replaced per
      * reveal frame via setPoints; colour ARGB; width in screen pixels; round caps and joins; zIndex then insertion
      * order; all polylines draw BELOW all markers (Google draws markers above other overlays); invisible lines are
      * neither drawn nor hit. Points behind the camera/horizon break the path rather than joining across.
@@ -122,7 +109,7 @@ public final class NativeMarkerLayer extends View {
         public boolean isVisible() { return visible; }
         public void setVisible(boolean v) { visible = v; layer.changed(false); }
         public boolean isClickable() { return clickable; }
-        public void setClickable(boolean c) { clickable = c; }
+        public void setClickable(boolean c) { clickable = c; layer.changed(false); }
         public Object getTag() { return tag; }
         public void setTag(Object t) { tag = t; }
         public boolean isRemoved() { return removed; }
@@ -133,8 +120,7 @@ public final class NativeMarkerLayer extends View {
     }
 
     private final List<Polyline> polylines = new ArrayList<>();
-    private final Path path = new Path();
-    private final Paint stroke = new Paint(Paint.ANTI_ALIAS_FLAG);
+
     private static final Comparator<Polyline> LINE_ORDER = (a, b) -> {
         int z = Float.compare(a.zIndex, b.zIndex);
         return z != 0 ? z : Long.compare(a.seq, b.seq);
@@ -148,57 +134,22 @@ public final class NativeMarkerLayer extends View {
         return p;
     }
 
-    private void drawPolylines(Canvas c) {
-        if (polylines.isEmpty()) return;
-        Collections.sort(polylines, LINE_ORDER);
-        for (Polyline l : polylines) {
-            if (!l.visible || l.ll.length < 4 || (l.color >>> 24) == 0 || !(l.width > 0f)) continue;
-            path.rewind();
-            boolean open = false;
-            for (int i = 0; i < l.ll.length; i += 2) {
-                if (!map.latLngToScreen(l.ll[i], l.ll[i + 1], xy) || !Float.isFinite(xy[0]) || !Float.isFinite(xy[1])) { open = false; continue; }
-                if (open) path.lineTo(xy[0], xy[1]); else { path.moveTo(xy[0], xy[1]); open = true; }
-            }
-            stroke.setColor(l.color); stroke.setStrokeWidth(l.width);
-            c.drawPath(path, stroke);
-        }
-    }
-
-    /** Topmost visible clickable polyline within half its width plus the touch slop of (x, y), or null. */
+    /** Purpose: compatibility helpers for package callers; use one published frame, never the mutable camera.
+     * NativeMapHost uses pick() below to request a fresh frame for confirmed taps. */
     Polyline hitPolyline(float x, float y) {
-        if (polylines.isEmpty() || !tappable || getVisibility() != VISIBLE) return null;   // nav (fading or hidden): not tappable
-        Collections.sort(polylines, LINE_ORDER);
-        float slop = android.view.ViewConfiguration.get(getContext()).getScaledTouchSlop();
-        for (int k = polylines.size() - 1; k >= 0; k--) {
-            Polyline l = polylines.get(k);
-            if (!l.visible || !l.clickable || l.ll.length < 4) continue;
-            double tol = l.width / 2f + slop, best = Double.POSITIVE_INFINITY;
-            float px = 0, py = 0; boolean have = false;
-            for (int i = 0; i < l.ll.length; i += 2) {
-                if (!map.latLngToScreen(l.ll[i], l.ll[i + 1], xy)) { have = false; continue; }
-                if (have) best = Math.min(best, segmentDistance(x, y, px, py, xy[0], xy[1]));
-                px = xy[0]; py = xy[1]; have = true;
-            }
-            if (best <= tol) return l;
-        }
-        return null;
-    }
-
-    private static double segmentDistance(float x, float y, float ax, float ay, float bx, float by) {
-        double dx = bx - ax, dy = by - ay, len = dx * dx + dy * dy;
-        double t = len == 0 ? 0 : Math.max(0, Math.min(1, ((x - ax) * dx + (y - ay) * dy) / len));
-        double cx = ax + t * dx - x, cy = ay + t * dy - y;
-        return Math.sqrt(cx * cx + cy * cy);
+        NavGlLayer.HitFrame frame = map.browseHitFrame();
+        return frame == null ? null : resolveLine(frame, x, y);
     }
 
     /** False from nav start (incl. the 0.45 s fade-out) until End Route: hidden or fading pins/lines are not tappable. */
     private boolean tappable = true;
-    void setTappable(boolean t) { tappable = t; }
+    void setTappable(boolean t) {
+        if (tappable == t) return;
+        tappable = t; pickTicket++; changed(false);
+    }
 
     private final List<Marker> markers = new ArrayList<>();
-    private final Paint paint = new Paint(Paint.FILTER_BITMAP_FLAG | Paint.ANTI_ALIAS_FLAG);
-    private final RectF dst = new RectF();
-    private final float[] xy = new float[2];
+
     private long nextSeq;
     private boolean sortDirty;
     private static final Comparator<Marker> ORDER = (a, b) -> {
@@ -209,8 +160,7 @@ public final class NativeMarkerLayer extends View {
     NativeMarkerLayer(Context context, NativeMapView map) {
         super(context);
         this.map = map;
-        setWillNotDraw(false);
-        stroke.setStyle(Paint.Style.STROKE); stroke.setStrokeCap(Paint.Cap.ROUND); stroke.setStrokeJoin(Paint.Join.ROUND);
+        setWillNotDraw(true);
     }
 
     /** Adds a visible, opaque marker anchored at the bottom centre (Google MarkerOptions defaults). */
@@ -223,43 +173,152 @@ public final class NativeMarkerLayer extends View {
 
     public int size() { return markers.size(); }
 
-    private void changed(boolean reorder) { if (reorder) sortDirty = true; postInvalidateOnAnimation(); }
+    private boolean publicationPending, released;
+    private long revision, publishedRevision = -1, pickTicket;
+    private final IdentityHashMap<Bitmap, Frozen> frozen = new IdentityHashMap<>();
+    private static final class Frozen {
+        final int generation;
+        final Bitmap image;
+        Frozen(int generation, Bitmap image) { this.generation = generation; this.image = image; }
+    }
+    private final Runnable publishStep = () -> { publicationPending = false; publishNow(); };
 
-    /** Camera moved: every marker must be re-projected on the next frame. */
-    void onCamera() { postInvalidateOnAnimation(); }
-
-    @Override protected void onDraw(Canvas c) {
-        drawPolylines(c);   // slice 3a: every polyline below every marker
-        if (markers.isEmpty()) return;
-        if (sortDirty) { Collections.sort(markers, ORDER); sortDirty = false; }
-        for (Marker m : markers) {
-            if (!m.visible || m.icon == null || m.icon.isRecycled() || m.alpha <= 0f) continue;
-            if (!map.latLngToScreen(m.lat, m.lng, xy) || !Float.isFinite(xy[0]) || !Float.isFinite(xy[1])) continue;
-            float w = m.icon.getWidth(), h = m.icon.getHeight();
-            dst.set(-m.anchorX * w, -m.anchorY * h, (1f - m.anchorX) * w, (1f - m.anchorY) * h);
-            int save = c.save();
-            c.translate(xy[0], xy[1]);
-            if (m.rotation != 0f) c.rotate(m.rotation);
-            paint.setAlpha(Math.round(m.alpha * 255f));
-            c.drawBitmap(m.icon, null, dst, paint);
-            c.restoreToCount(save);
-        }
+    /** Purpose: freeze one UI-frame's setter burst, including stationary-map artwork/alpha updates.
+     * Invocation: all handle setters, host fade and visibility/tappability changes.
+     * Contract: post on the ATTACHED map, not this unattached facade; latest-only immutable publication.
+     * No GL names, recycling or camera projection on UI. Verification: setter/caller and lifecycle review. */
+    private void changed(boolean reorder) {
+        if (map == null || released) return; // View construction can invoke overridden properties before map is assigned
+        if (reorder) sortDirty = true;
+        revision++;
+        if (!publicationPending) { publicationPending = true; map.postOnAnimation(publishStep); }
     }
 
-    /** Topmost visible marker whose rotated bitmap box contains (x, y), or null. */
-    Marker hit(float x, float y) {
-        if (!tappable || getVisibility() != VISIBLE) return null;   // nav (fading or hidden, host attachLive): not tappable
-        if (sortDirty) { Collections.sort(markers, ORDER); sortDirty = false; }
-        for (int i = markers.size() - 1; i >= 0; i--) {
-            Marker m = markers.get(i);
-            if (!m.visible || !m.clickable || m.icon == null) continue;
-            if (!map.latLngToScreen(m.lat, m.lng, xy)) continue;
-            double dx = x - xy[0], dy = y - xy[1];
-            double r = Math.toRadians(-m.rotation), cos = Math.cos(r), sin = Math.sin(r);
-            double lx = dx * cos - dy * sin, ly = dx * sin + dy * cos;
-            float w = m.icon.getWidth(), h = m.icon.getHeight();
-            if (lx >= -m.anchorX * w && lx <= (1f - m.anchorX) * w && ly >= -m.anchorY * h && ly <= (1f - m.anchorY) * h) return m;
+    /** Camera motion already wakes GL and reprojects the retained browse list with that frame's matrix. */
+    void onCamera() { }
+
+    @Override public void setAlpha(float alpha) { super.setAlpha(alpha); changed(false); }
+    @Override public void setVisibility(int visibility) {
+        int old = getVisibility();
+        super.setVisibility(visibility);
+        if (old != visibility) { pickTicket++; changed(false); }
+    }
+
+    private Bitmap freeze(Bitmap source, IdentityHashMap<Bitmap, Frozen> live) {
+        if (source == null || source.isRecycled()) return null;
+        if (!source.isMutable() && source.getConfig() != Bitmap.Config.HARDWARE) return source;
+        int generation = source.getGenerationId();
+        Frozen value = frozen.get(source);
+        if (value == null || value.generation != generation)
+            value = new Frozen(generation, source.copy(Bitmap.Config.ARGB_8888, false));
+        if (value.image == null) throw new IllegalStateException("Cannot snapshot browse artwork");
+        live.put(source, value);
+        return value.image;
+    }
+
+    private static double longitude(double lng) { return ((lng + 180.0) % 360.0 + 360.0) % 360.0 - 180.0; }
+
+    /** Geographic data stays geographic until GL captures the map frame. Width/anchors are physical pixels. */
+    // Paint.setAlpha used the same 8-bit per-marker opacity; group opacity remains independent.
+    private void publishNow() {
+        if (released) return;
+        map.removeCallbacks(publishStep); publicationPending = false;
+        ArrayList<NavGlLayer.Item> items = new ArrayList<>();
+        IdentityHashMap<Bitmap, Frozen> live = new IdentityHashMap<>();
+        boolean enabled = getVisibility() == VISIBLE;
+        if (enabled) {
+            Collections.sort(polylines, LINE_ORDER);
+            for (Polyline p : polylines) {
+                if (p.removed || !p.visible || p.ll.length < 4 || !Float.isFinite(p.width) || p.width < 0 || !Float.isFinite(p.zIndex)) continue;
+                // Invalid input is a path break; finite longitudes use the same nearest-world-copy policy as pins.
+                double[] ll = p.ll.clone();
+                for (int i = 0; i < ll.length; i += 2)
+                    if (Double.isFinite(ll[i + 1])) ll[i + 1] = longitude(ll[i + 1]);
+                NavGlLayer.Polyline geometry = new NavGlLayer.Polyline(ll);
+                items.add(new NavGlLayer.Line(geometry, 0, geometry.size(), p.color, p.width, 0, 0, 0,
+                        p.seq + 1, p.clickable));
+            }
+            if (sortDirty) { Collections.sort(markers, ORDER); sortDirty = false; }
+            for (Marker m : markers) {
+                if (m.removed || !m.visible || !Double.isFinite(m.lat) || !Double.isFinite(m.lng)
+                        || !Float.isFinite(m.anchorX) || !Float.isFinite(m.anchorY) || !Float.isFinite(m.alpha)
+                        || !Float.isFinite(m.rotation) || !Float.isFinite(m.zIndex)) continue;
+                Bitmap image = freeze(m.icon, live);
+                if (image == null) continue;
+                items.add(new NavGlLayer.Marker(image, m.lat, longitude(m.lng), m.anchorX, m.anchorY,
+                        Math.round(m.alpha * 255f) / 255f, m.rotation, m.seq + 1, m.clickable));
+            }
+        }
+        frozen.clear(); frozen.putAll(live); // bound defensive snapshots to live artwork, not historical frames
+        publishedRevision = revision;
+        float alpha = Float.isFinite(getAlpha()) ? Math.max(0, Math.min(1, getAlpha())) : 0;
+        map.setBrowseDrawList(new NavGlLayer.DrawList(enabled, items, alpha, tappable, publishedRevision));
+    }
+
+    interface PickCallback { void onPick(Marker marker, Polyline line); }
+
+    /** Purpose: resolve a confirmed tap from a newly requested GL draw, then dispatch the original handle on UI.
+     * Invocation: host's confirmed-single-tap path. Contract: one latest request; changed lists request another
+     * frame rather than project a newer mutable camera. Nav/visibility/release invalidates old callbacks.
+     * Resize invalidates the tap's coordinate space. A draw completion is explicitly not a presentation fence.
+     * Verification: frame-generation/source and hit arithmetic checks; device click-path acceptance is separate. */
+    void pick(float x, float y, PickCallback callback) {
+        final long ticket = ++pickTicket;
+        if (released || !tappable || getVisibility() != VISIBLE) { callback.onPick(null, null); return; }
+        publishNow();
+        final int viewW = map.getWidth(), viewH = map.getHeight();
+        map.requestBrowseHit(frame -> {
+            if (released || ticket != pickTicket) return;
+            if (map.getWidth() != viewW || map.getHeight() != viewH) return;
+            if (publicationPending || frame.generation != publishedRevision) { pick(x, y, callback); return; }
+            float sx = x * frame.frame.width / viewW, sy = y * frame.frame.height / viewH;
+            Marker marker = resolveMarker(frame, sx, sy);
+            Polyline line = marker == null ? resolveLine(frame, sx, sy) : null;
+            NavGlLayer.trace("markerHit draw=" + frame.frame.id + " scene=" + frame.frame.scene.id
+                    + " surface=" + frame.frame.surface + " browseGen=" + frame.generation
+                    + " id=" + (marker != null ? marker.seq + 1 : line != null ? line.seq + 1 : 0));
+            callback.onPick(marker, line);
+        });
+    }
+
+    private Marker resolveMarker(NavGlLayer.HitFrame frame, float x, float y) {
+        if (!frame.tappable || !tappable || getVisibility() != VISIBLE) return null;
+        for (int i = frame.hits.size() - 1; i >= 0; i--) {
+            NavGlLayer.Hit h = frame.hits.get(i);
+            if (!h.marker || !h.contains(x, y, 0)) continue;
+            for (Marker m : markers)
+                if (m.seq + 1 == h.id && !m.removed && m.visible && m.clickable) return m;
         }
         return null;
+    }
+
+    private Polyline resolveLine(NavGlLayer.HitFrame frame, float x, float y) {
+        if (!frame.tappable || !tappable || getVisibility() != VISIBLE) return null;
+        float scale = Math.max(frame.frame.width / (float) Math.max(1, map.getWidth()),
+                frame.frame.height / (float) Math.max(1, map.getHeight()));
+        float slop = android.view.ViewConfiguration.get(getContext()).getScaledTouchSlop() * scale;
+        for (int i = frame.hits.size() - 1; i >= 0; i--) {
+            NavGlLayer.Hit h = frame.hits.get(i);
+            if (h.marker || !h.contains(x, y, slop)) continue;
+            for (Polyline p : polylines)
+                if (p.seq + 1 == h.id && !p.removed && p.visible && p.clickable) return p;
+        }
+        return null;
+    }
+
+    /** Compatibility helper; confirmed host taps use pick() so a pending frame is never guessed. */
+    Marker hit(float x, float y) {
+        NavGlLayer.HitFrame frame = map.browseHitFrame();
+        return frame == null ? null : resolveMarker(frame, x, y);
+    }
+
+    void cancelPick() { pickTicket++; map.cancelBrowseHit(); }
+
+    /** Stop only this publisher; navigation retains its independently owned draw list. */
+    void release() {
+        cancelPick();
+        released = true; map.removeCallbacks(publishStep); publicationPending = false;
+        frozen.clear();
+        map.setBrowseDrawList(new NavGlLayer.DrawList(false, Collections.emptyList(), 0f, false, ++revision));
     }
 }

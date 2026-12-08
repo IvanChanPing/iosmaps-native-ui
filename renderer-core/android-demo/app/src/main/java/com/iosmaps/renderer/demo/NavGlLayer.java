@@ -15,9 +15,9 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 
-/** Purpose: composite map-pinned navigation inside the map frame, before glass samples it.
- * Invocation: NativeGpuRenderer.onDrawFrame after drawMapFrame, with the SAME captured Scene.
- * Contract: UI publishes an immutable DrawList via volatile swap. All projection, GL names,
+/** Purpose: composite separately owned navigation and browse channels in the map frame before glass.
+ * Invocation: NativeGpuRenderer.onDrawFrame after drawMapFrame, with the SAME Scene/native camera/viewport.
+ * Contract: UI publishes independent immutable DrawLists via volatile swaps. All projection, GL names,
  * uploads, retirement and draw calls belong to GL. No View/session/rule reads on that thread.
  * Uses GLES20 drawing/shaders; the host already requires GLES3, so GLES30 VAO isolation avoids
  * corrupting native attribute pointers. Restores every touched GL state, even on failure.
@@ -29,6 +29,106 @@ import java.util.Map;
 final class NavGlLayer {
     interface Item { }
 
+    /** Purpose: immutable witness for one completed map draw; all overlay projection uses this matrix.
+     * Invocation: GL after drawMapFrame/copyCamera, before nav, browse and glass composition.
+     * Contract: native flat-pixel camera, physical GL viewport and the same captured Scene; no View reads.
+     * Visual: plane-anchored billboards only. Ground-disc and surface-height policies are deferred.
+     * Verification: matrix parity and source-order checks; a draw ID is not a presentation acknowledgment. */
+    static final class Frame {
+        final NativeGpuRenderer.Scene scene;
+        final long id, surface;
+        final int width, height, matrixHash;
+        private final float[] camera;
+        Frame(NativeGpuRenderer.Scene scene, long id, long surface, int width, int height, float[] camera) {
+            this.scene = scene; this.id = id; this.surface = surface; this.width = width; this.height = height;
+            this.camera = camera.clone(); matrixHash = java.util.Arrays.hashCode(this.camera);
+        }
+    }
+
+    /** Purpose: retain the exact projected primitives used to draw browse overlays, without retaining bitmaps.
+     * Invocation: GL constructs; UI reads after volatile publication or a requested-frame callback.
+     * Contract: stable handle IDs, line segments or four clockwise quad corners, copied at construction.
+     * Alpha-zero clickable items retain geometry. No mutable-camera projection is allowed while picking.
+     * Verification: rotated-quad/segment arithmetic and stale-handle review; real taps require device acceptance. */
+    static final class Hit {
+        final long id;
+        final boolean marker;
+        private final float[] points;
+        private final float halfWidth;
+        Hit(long id, boolean marker, float[] points, float halfWidth) {
+            this.id = id; this.marker = marker; this.points = points.clone(); this.halfWidth = halfWidth;
+        }
+        boolean contains(float x, float y, float slop) {
+            if (marker) {
+                boolean positive = false, negative = false;
+                for (int i = 0; i < 4; i++) {
+                    int a = i * 2, b = ((i + 1) & 3) * 2;
+                    double cross = (points[b] - points[a]) * (y - points[a + 1])
+                            - (points[b + 1] - points[a + 1]) * (x - points[a]);
+                    positive |= cross > 0; negative |= cross < 0;
+                }
+                return !(positive && negative);
+            }
+            double tolerance = halfWidth + slop;
+            for (int i = 0; i < points.length; i += 4) {
+                double ax = points[i], ay = points[i + 1], dx = points[i + 2] - ax, dy = points[i + 3] - ay;
+                double length = dx * dx + dy * dy;
+                double t = length == 0 ? 0 : Math.max(0, Math.min(1, ((x - ax) * dx + (y - ay) * dy) / length));
+                if (Math.hypot(ax + t * dx - x, ay + t * dy - y) <= tolerance) return true;
+            }
+            return false;
+        }
+    }
+
+    static final class HitFrame {
+        final Frame frame;
+        final long generation;
+        final boolean tappable;
+        final List<Hit> hits;
+        HitFrame(Frame frame, DrawList browse, List<Hit> hits) {
+            this.frame = frame; generation = browse.generation; tappable = browse.enabled && browse.tappable;
+            this.hits = Collections.unmodifiableList(new ArrayList<>(hits));
+        }
+    }
+
+    // One retained frame and one pending tap bound memory; context loss invalidates screen geometry.
+    private volatile HitFrame hitFrame;
+    HitFrame hitSnapshot() { return hitFrame; }
+    void publishHits(HitFrame value) { hitFrame = value; }
+
+    /** Purpose: route bounded map-frame evidence through the host app's existing DiagLog uploader.
+     * Invocation: NativeMapHost.setMarkerDiagnostics; app DiagLog.init installs its existing post function.
+     * Contract: sampled on GL, delivered by the main looper; no network work in a frame and no second collector.
+     * Verification: source wiring; actual collector receipt is part of the diagnostic-device run. */
+    private static volatile java.util.function.Consumer<String> diagnostics;
+    static void setDiagnostics(java.util.function.Consumer<String> value) { diagnostics = value; }
+    private static final android.os.Handler DIAG_MAIN = new android.os.Handler(android.os.Looper.getMainLooper());
+    private static final java.util.concurrent.atomic.AtomicReference<String> diagnosticLine =
+            new java.util.concurrent.atomic.AtomicReference<>();
+    private static final java.util.concurrent.atomic.AtomicBoolean diagnosticPosted =
+            new java.util.concurrent.atomic.AtomicBoolean();
+    private static final Runnable DRAIN_DIAGNOSTIC = new Runnable() {
+        @Override public void run() {
+            try {
+                String line = diagnosticLine.getAndSet(null);
+                java.util.function.Consumer<String> sink = diagnostics;
+                if (line != null && sink != null) sink.accept(line);
+            } finally {
+                diagnosticPosted.set(false);
+                if (diagnosticLine.get() != null) scheduleDiagnostic();
+            }
+        }
+    };
+    private static void scheduleDiagnostic() {
+        if (diagnosticPosted.compareAndSet(false, true)) DIAG_MAIN.post(DRAIN_DIAGNOSTIC);
+    }
+    static void trace(String line) {
+        DiagLog.log(line);
+        if (diagnostics == null) return;
+        diagnosticLine.set(line); // latest-only: a stalled UI cannot accumulate frame-summary callbacks
+        scheduleDiagnostic();
+    }
+
     /** UI-owned input becomes immutable here, including each lat/lng pair. */
     static final class Polyline {
         private final double[] ll;
@@ -38,6 +138,7 @@ final class NavGlLayer {
                 double[] p = points.get(i); ll[2 * i] = p[0]; ll[2 * i + 1] = p[1];
             }
         }
+        Polyline(double[] points) { ll = points.clone(); }
         int size() { return ll.length / 2; }
     }
 
@@ -49,13 +150,19 @@ final class NavGlLayer {
         final float width, casingWidth;
         /** routeHiddenColor: colour drawn only where a 3D building is in front of this line (0 = no depth handling). */
         final int occludedColor;
+        final long id;
+        final boolean clickable;
         Line(Polyline points, int from, int to, int color, float width, int casingColor, float casingWidth) {
             this(points, from, to, color, width, casingColor, casingWidth, 0);
         }
         Line(Polyline points, int from, int to, int color, float width, int casingColor, float casingWidth, int occludedColor) {
+            this(points, from, to, color, width, casingColor, casingWidth, occludedColor, 0, false);
+        }
+        Line(Polyline points, int from, int to, int color, float width, int casingColor, float casingWidth,
+             int occludedColor, long id, boolean clickable) {
             this.points = points; this.from = Math.max(0, from); this.to = Math.min(points.size(), to);
             this.color = color; this.width = width; this.casingColor = casingColor; this.casingWidth = casingWidth;
-            this.occludedColor = occludedColor;
+            this.occludedColor = occludedColor; this.id = id; this.clickable = clickable;
         }
     }
 
@@ -65,6 +172,9 @@ final class NavGlLayer {
         final Bitmap image;
         final double lat, lng, course;
         final float anchorX, anchorY, offsetX, offsetY;
+        final float opacity, screenRotation;
+        final long id;
+        final boolean clickable;
         /** groundBadge: lies flat on the map (iOS nav puck), so camera pitch foreshortens it; false = upright billboard. */
         final boolean ground;
         Marker(Bitmap image, double lat, double lng, float ax, float ay, float ox, float oy, double course) {
@@ -78,33 +188,57 @@ final class NavGlLayer {
         final Bitmap occluded;
         Marker(Bitmap image, double lat, double lng, float ax, float ay, float ox, float oy, double course, boolean ground,
                Bitmap occluded) {
+            this(image, lat, lng, ax, ay, ox, oy, course, ground, occluded, 1f, Float.NaN, 0, false);
+        }
+        /** Browse sway is clockwise screen rotation; never subtract camera bearing from it. */
+        Marker(Bitmap image, double lat, double lng, float ax, float ay, float opacity, float screenRotation,
+               long id, boolean clickable) {
+            this(image, lat, lng, ax, ay, 0, 0, Double.NaN, false, null, opacity, screenRotation, id, clickable);
+        }
+        private Marker(Bitmap image, double lat, double lng, float ax, float ay, float ox, float oy, double course,
+                       boolean ground, Bitmap occluded, float opacity, float screenRotation, long id, boolean clickable) {
             if (image.isMutable() || image.isRecycled()) throw new IllegalArgumentException("Immutable live artwork required");
             if (occluded != null && (occluded.isMutable() || occluded.isRecycled())) throw new IllegalArgumentException("Immutable occluded artwork required");
             this.image = image; this.lat = lat; this.lng = lng; anchorX = ax; anchorY = ay;
             offsetX = ox; offsetY = oy; this.course = course; this.ground = ground; this.occluded = occluded;
+            this.opacity = opacity; this.screenRotation = screenRotation; this.id = id; this.clickable = clickable;
         }
     }
 
     static final class DrawList {
+        private static final java.util.concurrent.atomic.AtomicLong IDS = new java.util.concurrent.atomic.AtomicLong();
         static final DrawList EMPTY = new DrawList(true, Collections.emptyList());
         static final DrawList CANVAS = new DrawList(false, Collections.emptyList());
-        final boolean enabled;
+        final boolean enabled, tappable;
+        final long generation;
+        final float alpha;
         private final List<Item> items;
         /** Route-behind-buildings: active above this map zoom (NaN = off); ground lift in px for the depth test. */
         final float occlusionMinZ, occlusionLiftPx;
         DrawList(boolean enabled, List<Item> items) { this(enabled, items, Float.NaN, 0f); }
         DrawList(boolean enabled, List<Item> items, float occlusionMinZ, float occlusionLiftPx) {
+            this(enabled, items, occlusionMinZ, occlusionLiftPx, 1f, false, IDS.incrementAndGet());
+        }
+        DrawList(boolean enabled, List<Item> items, float alpha, boolean tappable, long generation) {
+            this(enabled, items, Float.NaN, 0f, alpha, tappable, generation);
+        }
+        private DrawList(boolean enabled, List<Item> items, float occlusionMinZ, float occlusionLiftPx,
+                         float alpha, boolean tappable, long generation) {
             this.enabled = enabled; this.items = Collections.unmodifiableList(new ArrayList<>(items));
             this.occlusionMinZ = occlusionMinZ; this.occlusionLiftPx = occlusionLiftPx;
+            this.alpha = alpha; this.tappable = tappable; this.generation = generation;
         }
     }
 
     private volatile DrawList published = DrawList.EMPTY;
     void submit(DrawList list) { published = list; }
     DrawList snapshot() { return published; }
+    private volatile DrawList browse = DrawList.EMPTY;
+    void submitBrowse(DrawList list) { browse = list; }
+    DrawList browseSnapshot() { return browse; }
 
     private final IdentityHashMap<Bitmap, Integer> textures = new IdentityHashMap<>();
-    private int program, vao, vbo, ebo, uSize, uRadius, uMode, uColor, uTex;
+    private int program, vao, vbo, ebo, uSize, uRadius, uMode, uColor, uTex, uOpacity;
     private long loggedAt;
     private int vertices, lines, markers;
     private ByteBuffer scratch = ByteBuffer.allocateDirect(4096).order(ByteOrder.nativeOrder());
@@ -117,100 +251,116 @@ final class NavGlLayer {
      * Verification: source lifecycle checks; actual pause/resume requires device acceptance. */
     void contextLost() {
         program = vao = vbo = ebo = 0; depthProgram = 0; markerDepthProgram = 0; textures.clear(); loggedAt = 0;
+        hitFrame = null;
     }
 
-    /** Purpose: execute ordered commands with explicit frame-camera values.
-     * Contract: save/restore enclosing native/label state; no extra redraw timer or glFinish.
-     * Timing is CPU projection/upload/submission wall time, not GPU completion time.
-     * Errors propagate to the renderer's existing visible failure path; no silent missing layer.
-     * Verification: javac and source checks, not a GL runtime test. */
-    void draw(NativeGpuRenderer.Scene s, DrawList list, int width, int height) { draw(s, list, width, height, null); }
-
-    /** camera = the native owner's cameraPx matrix for this frame (NativeGpuRenderer.labelCamera, the same one that
-     * produced the 3D building depth). Route lines carrying an occludedColor are then drawn in two depth-tested passes,
-     * like iOS RouteLine passes LessEqual (visible part) and Greater (hidden part, VectorKit 0x1b6b8cb20 pass 17/18). */
-    void draw(NativeGpuRenderer.Scene s, DrawList list, int width, int height, float[] camera) {
-        if (s == null) return;
-        checkError("before navigation"); // retain attribution: an earlier pass error must not be silently consumed
+    /** Purpose: execute independent nav/browse channels in one map frame before glass.
+     * Invocation: renderer captures both lists and the native matrix once.
+     * Contract: retire textures against their union, preserve nav order/depth policy, then draw browse
+     * lines and billboards in their UI-sorted order. Frame hits come from these exact projected primitives.
+     * A zero-opacity clickable bitmap still publishes its quad, preserving the public Marker contract.
+     * Verification: source/channel/geometry checks; no device result is implied. */
+    HitFrame draw(Frame frame, DrawList navigation, DrawList browse) {
+        NativeGpuRenderer.Scene s = frame.scene;
+        int width = frame.width, height = frame.height;
+        float[] camera = frame.camera;
+        checkError("before overlays");
         long start = System.nanoTime();
         vertices = lines = markers = 0;
+        ArrayList<Hit> hits = new ArrayList<>();
         State saved = new State();
         try {
-            retireTextures(list);
-            if (!list.enabled || list.items.isEmpty()) return;
-            if (program == 0) init();
-            GLES20.glViewport(0, 0, width, height);
-            GLES20.glDisable(GLES20.GL_DEPTH_TEST); GLES20.glDisable(GLES20.GL_STENCIL_TEST);
-            GLES20.glDisable(GLES20.GL_SCISSOR_TEST); GLES20.glDisable(GLES20.GL_CULL_FACE);
-            GLES20.glColorMask(true, true, true, true);
-            GLES20.glEnable(GLES20.GL_BLEND);
-            GLES20.glBlendEquationSeparate(GLES20.GL_FUNC_ADD, GLES20.GL_FUNC_ADD);
-            GLES20.glBlendFuncSeparate(GLES20.GL_ONE, GLES20.GL_ONE_MINUS_SRC_ALPHA,
-                    GLES20.GL_ONE, GLES20.GL_ONE_MINUS_SRC_ALPHA);
-            GLES20.glUseProgram(program); GLES30.glBindVertexArray(vao);
-            GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, vbo);
-            GLES20.glBindBuffer(GLES20.GL_ELEMENT_ARRAY_BUFFER, ebo);
-            GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
-            GLES20.glUniform1i(uTex, 0); GLES20.glUniform2f(uSize, width, height);
-            // Route-behind-buildings gate: iOS clears the hidden-route pass at zoom <= 15 (context+0x90, 0x1b6ad1a0c).
-            float zoom = (float) (Math.log(16.0 * s.unit / s.density) / Math.log(2));
-            boolean occlusion = camera != null && !Float.isNaN(list.occlusionMinZ) && zoom > list.occlusionMinZ
-                    && s.pitch > 0f && android.opengl.Matrix.invertM(inverse, 0, camera, 0);
-            markerOcclusion = occlusion; frameCamera = camera; frameLift = list.occlusionLiftPx;
-            // Same polyline/range is shared by casing and fill. Project/tessellate once per range/frame.
-            IdentityHashMap<Polyline, Map<Long, StrokeMesh>> projected = new IdentityHashMap<>();
-            for (Item item : list.items) {
-                if (item instanceof Line) {
-                    Line line = (Line) item;
-                    Map<Long, StrokeMesh> ranges = projected.get(line.points);
-                    if (ranges == null) { ranges = new java.util.HashMap<>(); projected.put(line.points, ranges); }
-                    long key = ((long) line.from << 32) | (line.to & 0xffffffffL);
-                    StrokeMesh path = ranges.get(key);
-                    float margin = Math.max(line.width, line.casingWidth) / 2 + 2;
-                    if (path == null || path.margin < margin) { path = projectLine(line, s, width, height); ranges.put(key, path); }
-                    if (path.vertices.length == 0) continue;
-                    uploadLine(path);
-                    if (occlusion && line.occludedColor != 0) {
-                        // routeVisiblePart: normal colour only where nothing is in front (depth LEQUAL);
-                        // routeHiddenPart: faint iOS #006DDC only where a building is in front (depth GREATER).
-                        // Only building/tree pixels (stencil bit 0x80, TileGpuRenderer::markBuildingStencil) can hide
-                        // the route; raised kerbs/sidewalks/decks also write depth and hid it on open road (user shots).
-                        GLES20.glEnable(GLES20.GL_STENCIL_TEST); GLES20.glStencilMask(0);
-                        GLES20.glStencilOp(GLES20.GL_KEEP, GLES20.GL_KEEP, GLES20.GL_KEEP);
-                        GLES20.glStencilFunc(GLES20.GL_EQUAL, 0, BUILDING_STENCIL_BIT);
-                        depthStroke(path, line.color, line.width, GLES20.GL_ALWAYS, camera, list.occlusionLiftPx, width, height);
-                        GLES20.glStencilFunc(GLES20.GL_EQUAL, BUILDING_STENCIL_BIT, BUILDING_STENCIL_BIT);
-                        depthStroke(path, line.color, line.width, GLES20.GL_LEQUAL, camera, list.occlusionLiftPx, width, height);
-                        // Hidden colour is see-through: round joins/caps overlap, so each pixel takes it once (bit 0x40
-                        // set on first draw; user shots 8:34 showed stacked dark circles at turns). Cleared per line.
-                        GLES20.glStencilMask(DRAWN_STENCIL_BIT);
-                        GLES20.glStencilFunc(GLES20.GL_EQUAL, BUILDING_STENCIL_BIT, BUILDING_STENCIL_BIT | DRAWN_STENCIL_BIT);
-                        GLES20.glStencilOp(GLES20.GL_KEEP, GLES20.GL_KEEP, GLES20.GL_INVERT);
-                        depthStroke(path, line.occludedColor, line.width, GLES20.GL_GREATER, camera, list.occlusionLiftPx, width, height);
-                        GLES20.glClear(GLES20.GL_STENCIL_BUFFER_BIT);   // mask 0x40: clears only the drawn bit
-                        GLES20.glDisable(GLES20.GL_STENCIL_TEST); GLES20.glStencilMask(0xff);
-                        GLES20.glDisable(GLES20.GL_DEPTH_TEST); GLES20.glUseProgram(program);
+            retireTextures(navigation, browse);
+            for (DrawList list : new DrawList[]{navigation, browse}) {
+                if (!list.enabled || list.items.isEmpty()) continue;
+                if (program == 0) init();
+                GLES20.glViewport(0, 0, width, height);
+                GLES20.glDisable(GLES20.GL_DEPTH_TEST); GLES20.glDisable(GLES20.GL_STENCIL_TEST);
+                GLES20.glDisable(GLES20.GL_SCISSOR_TEST); GLES20.glDisable(GLES20.GL_CULL_FACE);
+                GLES20.glColorMask(true, true, true, true);
+                GLES20.glEnable(GLES20.GL_BLEND);
+                GLES20.glBlendEquationSeparate(GLES20.GL_FUNC_ADD, GLES20.GL_FUNC_ADD);
+                GLES20.glBlendFuncSeparate(GLES20.GL_ONE, GLES20.GL_ONE_MINUS_SRC_ALPHA,
+                        GLES20.GL_ONE, GLES20.GL_ONE_MINUS_SRC_ALPHA);
+                GLES20.glUseProgram(program); GLES30.glBindVertexArray(vao);
+                GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, vbo);
+                GLES20.glBindBuffer(GLES20.GL_ELEMENT_ARRAY_BUFFER, ebo);
+                GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
+                GLES20.glUniform1i(uTex, 0); GLES20.glUniform2f(uSize, width, height);
+                channelAlpha = list.alpha;
+                collectHits = list == browse && browse.tappable ? hits : null;
+                // Route-behind-buildings gate: iOS clears the hidden-route pass at zoom <= 15 (context+0x90, 0x1b6ad1a0c).
+                float zoom = (float) (Math.log(16.0 * s.unit / s.density) / Math.log(2));
+                boolean occlusion = camera != null && !Float.isNaN(list.occlusionMinZ) && zoom > list.occlusionMinZ
+                        && s.pitch > 0f && android.opengl.Matrix.invertM(inverse, 0, camera, 0);
+                markerOcclusion = occlusion; frameCamera = camera; frameLift = list.occlusionLiftPx;
+                // Same polyline/range is shared by casing and fill. Project/tessellate once per range/frame.
+                IdentityHashMap<Polyline, Map<Long, StrokeMesh>> projected = new IdentityHashMap<>();
+                for (Item item : list.items) {
+                    GLES20.glUniform1f(uOpacity, list.alpha);
+                    if (item instanceof Line) {
+                        Line line = (Line) item;
+                        Map<Long, StrokeMesh> ranges = projected.get(line.points);
+                        if (ranges == null) { ranges = new java.util.HashMap<>(); projected.put(line.points, ranges); }
+                        long key = ((long) line.from << 32) | (line.to & 0xffffffffL);
+                        StrokeMesh path = ranges.get(key);
+                        float margin = Math.max(line.width, line.casingWidth) / 2 + 2;
+                        if (path == null || path.margin < margin) { path = projectLine(line, s, width, height); ranges.put(key, path); }
+                        if (collectHits != null && line.clickable && line.id != 0)
+                            collectHits.add(new Hit(line.id, false, path.segments, line.width / 2f));
+                        if (path.vertices.length == 0) continue;
+                        uploadLine(path);
+                        if (occlusion && line.occludedColor != 0) {
+                            // routeVisiblePart: normal colour only where nothing is in front (depth LEQUAL);
+                            // routeHiddenPart: faint iOS #006DDC only where a building is in front (depth GREATER).
+                            // Only building/tree pixels (stencil bit 0x80, TileGpuRenderer::markBuildingStencil) can hide
+                            // the route; raised kerbs/sidewalks/decks also write depth and hid it on open road (user shots).
+                            GLES20.glEnable(GLES20.GL_STENCIL_TEST); GLES20.glStencilMask(0);
+                            GLES20.glStencilOp(GLES20.GL_KEEP, GLES20.GL_KEEP, GLES20.GL_KEEP);
+                            GLES20.glStencilFunc(GLES20.GL_EQUAL, 0, BUILDING_STENCIL_BIT);
+                            depthStroke(path, line.color, line.width, GLES20.GL_ALWAYS, camera, list.occlusionLiftPx, width, height);
+                            GLES20.glStencilFunc(GLES20.GL_EQUAL, BUILDING_STENCIL_BIT, BUILDING_STENCIL_BIT);
+                            depthStroke(path, line.color, line.width, GLES20.GL_LEQUAL, camera, list.occlusionLiftPx, width, height);
+                            // Hidden colour is see-through: round joins/caps overlap, so each pixel takes it once (bit 0x40
+                            // set on first draw; user shots 8:34 showed stacked dark circles at turns). Cleared per line.
+                            GLES20.glStencilMask(DRAWN_STENCIL_BIT);
+                            GLES20.glStencilFunc(GLES20.GL_EQUAL, BUILDING_STENCIL_BIT, BUILDING_STENCIL_BIT | DRAWN_STENCIL_BIT);
+                            GLES20.glStencilOp(GLES20.GL_KEEP, GLES20.GL_KEEP, GLES20.GL_INVERT);
+                            depthStroke(path, line.occludedColor, line.width, GLES20.GL_GREATER, camera, list.occlusionLiftPx, width, height);
+                            GLES20.glClear(GLES20.GL_STENCIL_BUFFER_BIT);   // mask 0x40: clears only the drawn bit
+                            GLES20.glDisable(GLES20.GL_STENCIL_TEST); GLES20.glStencilMask(0xff);
+                            GLES20.glDisable(GLES20.GL_DEPTH_TEST); GLES20.glUseProgram(program);
+                            lines++;
+                            continue;
+                        }
+                        if (line.casingWidth > 0) stroke(path, line.casingColor, line.casingWidth);
+                        stroke(path, line.color, line.width);
                         lines++;
-                        continue;
+                    } else if (item instanceof Marker) {
+                        drawMarker((Marker) item, s, width, height);
                     }
-                    if (line.casingWidth > 0) stroke(path, line.casingColor, line.casingWidth);
-                    stroke(path, line.color, line.width);
-                    lines++;
-                } else if (item instanceof Marker) {
-                    drawMarker((Marker) item, s, width, height);
                 }
             }
-            checkError("navigation draw");
+            checkError("overlay draw");
         } finally {
+            collectHits = null;
             saved.restore();
-            long now = System.nanoTime();
-            if (now - loggedAt >= 1_000_000_000L) {
-                loggedAt = now;
-                DiagLog.log(String.format(Locale.US, "iosnav gl-layer lines=%d markers=%d verts=%d ms=%.3f",
-                        lines, markers, vertices, (now - start) / 1e6));
-            }
         }
+        long now = System.nanoTime();
+        // One bounded summary per second; frame/scene/matrix tags identify every batch in the sampled draw.
+        if (now - loggedAt >= 1_000_000_000L) {
+            loggedAt = now;
+            trace(String.format(Locale.US, "markerFrame draw=%d scene=%d surface=%d matrix=%08x viewport=%dx%d"
+                            + " camera=%.9f,%.9f unit=%.6f pitch=%.6f bearing=%.6f mode=%d"
+                            + " navGen=%d browseGen=%d groupAlpha=%.3f lines=%d markers=%d hits=%d ms=%.3f",
+                    frame.id, s.id, frame.surface, frame.matrixHash, width, height, s.x, s.y, s.unit,
+                    s.pitch, s.bearing, s.mode, navigation.generation, browse.generation, browse.alpha,
+                    lines, markers, hits.size(), (now - start) / 1e6));
+        }
+        return new HitFrame(frame, browse, hits);
     }
+    private List<Hit> collectHits;
+    private float channelAlpha = 1f;
 
     /** Reuse the canonical round-strip builder after frame projection, with horizon breaks.
      * Empty/single-point subpaths match Canvas Path stroke behavior (a move alone draws nothing).
@@ -225,10 +375,14 @@ final class NavGlLayer {
         TilePath path = new TilePath();
         boolean have = false, open = false;
         float px = 0, py = 0;
+        float[] segments = new float[Math.max(0, line.to - line.from - 1) * 4];
+        int segmentFloats = 0;
         float margin = Math.max(line.width, line.casingWidth) / 2 + 2; // include MSAA edge samples
         for (int i = line.from; i < line.to; i++) {
             if (!project(line.points.ll[2 * i], line.points.ll[2 * i + 1], s, w, h)) { have = open = false; continue; }
             if (!have) { px = xy[0]; py = xy[1]; have = true; continue; }
+            segments[segmentFloats++] = px; segments[segmentFloats++] = py;
+            segments[segmentFloats++] = xy[0]; segments[segmentFloats++] = xy[1];
             if ((px < -margin && xy[0] < -margin) || (px > w + margin && xy[0] > w + margin)
                     || (py < -margin && xy[1] < -margin) || (py > h + margin && xy[1] > h + margin)) {
                 open = false; px = xy[0]; py = xy[1]; continue;
@@ -238,7 +392,7 @@ final class NavGlLayer {
             px = xy[0]; py = xy[1];
         }
         path.prepare(true);
-        return new StrokeMesh(path, margin);
+        return new StrokeMesh(path, margin, java.util.Arrays.copyOf(segments, segmentFloats));
     }
 
     /** Purpose: reuse TilePath's packed round quads with the requested GL_TRIANGLE_STRIP topology.
@@ -248,11 +402,12 @@ final class NavGlLayer {
      * Verification: packed format read from TilePath.pack; javac/source checks. */
     private static final class StrokeMesh {
         final byte[] vertices, indices;
+        final float[] segments;
         final boolean wide;
         final int count;
         final float margin;
-        StrokeMesh(TilePath path, float margin) {
-            vertices = path.vertexBytes(); wide = path.wideIndices(); this.margin = margin;
+        StrokeMesh(TilePath path, float margin, float[] segments) {
+            vertices = path.vertexBytes(); wide = path.wideIndices(); this.margin = margin; this.segments = segments;
             int quads = path.vertexCount() / 4;
             count = quads == 0 ? 0 : Math.subtractExact(Math.multiplyExact(quads, 6), 2);
             ByteBuffer out = ByteBuffer.allocate(Math.multiplyExact(count, wide ? 4 : 2)).order(ByteOrder.nativeOrder());
@@ -267,8 +422,7 @@ final class NavGlLayer {
     }
 
     private boolean project(double lat, double lng, NativeGpuRenderer.Scene s, int w, int h) {
-        return NavProjection.project(lat, lng, s.x, s.y, s.unit, s.pitch, s.bearing, w, h, xy)
-                && Float.isFinite(xy[0]) && Float.isFinite(xy[1]);
+        return NavProjection.projectMatrix(lat, lng, s.x, s.y, s.unit, frameCamera, w, h, xy);
     }
 
     private ByteBuffer bytes(byte[] data) {
@@ -358,7 +512,9 @@ final class NavGlLayer {
     private void drawMarker(Marker m, NativeGpuRenderer.Scene s, int w, int h) {
         if (!project(m.lat, m.lng, s, w, h)) return;
         float x = xy[0] + m.offsetX, y = xy[1] + m.offsetY;
-        double radians = Double.isNaN(m.course) ? 0 : Math.toRadians(m.course) - s.bearing;
+        double radians = Float.isNaN(m.screenRotation)
+                ? (Double.isNaN(m.course) ? 0 : Math.toRadians(m.course) - s.bearing)
+                : Math.toRadians(m.screenRotation);
         double cos = Math.cos(radians), sin = Math.sin(radians);
         // ground badge (iOS puck lies on the map and tilts with the camera, real capture native-nav-t966/t1330): rotate in
         // the ground plane, then foreshorten the screen-vertical axis by cos(pitch); upright billboards skip the squash
@@ -372,6 +528,13 @@ final class NavGlLayer {
             minX = Math.min(minX, sx); maxX = Math.max(maxX, sx); minY = Math.min(minY, sy); maxY = Math.max(maxY, sy);
         }
         if (maxX < 0 || maxY < 0 || minX > w || minY > h) return;
+        if (collectHits != null && m.clickable && m.id != 0) {
+            // GL strip order 0,1,2,3 becomes perimeter 0,1,3,2 for the same rotated quad.
+            collectHits.add(new Hit(m.id, true, new float[]{quad[0], quad[1], quad[5], quad[6],
+                    quad[15], quad[16], quad[10], quad[11]}, 0));
+        }
+        if (!(m.opacity > 0f) || !(channelAlpha > 0f)) return;
+        GLES20.glUniform1f(uOpacity, channelAlpha * m.opacity);
         int texture = textureFor(m.image);
         ensureScratch(80); scratch.clear(); scratch.asFloatBuffer().put(quad); scratch.limit(80);
         GLES20.glBufferData(GLES20.GL_ARRAY_BUFFER, 80, scratch, GLES20.GL_STREAM_DRAW);
@@ -379,7 +542,7 @@ final class NavGlLayer {
         GLES20.glVertexAttribPointer(1, 2, GLES20.GL_FLOAT, false, 20, 8);
         GLES20.glVertexAttribPointer(2, 1, GLES20.GL_FLOAT, false, 20, 16);
         if (markerOcclusion && m.occluded != null) {
-            depthMarker(texture, textureFor(m.occluded), w, h);
+            depthMarker(texture, textureFor(m.occluded), w, h, channelAlpha * m.opacity);
             vertices += 4; markers++;
             return;
         }
@@ -408,13 +571,13 @@ final class NavGlLayer {
      * normal art; building pixel -> normal art where the puck is in front (LEQUAL), occluded art where a building is in
      * front (GREATER). The quad's ground depth is recovered per fragment by MFS (the puck lies on the map).
      * Verification: javac only; GPU/device behaviour UNVERIFIED. */
-    private void depthMarker(int normal, int hidden, int w, int h) {
+    private void depthMarker(int normal, int hidden, int w, int h, float opacity) {
         if (markerDepthProgram == 0) initMarkerDepth();
         GLES20.glUseProgram(markerDepthProgram);
         GLES20.glUniform2f(mSize, w, h); GLES20.glUniform1f(mRadius, 0f); GLES20.glUniform1i(mTex, 0);
         GLES20.glUniformMatrix4fv(mCam, 1, false, frameCamera, 0);
         GLES20.glUniformMatrix4fv(mInv, 1, false, inverse, 0);
-        GLES20.glUniform1f(mLift, frameLift);
+        GLES20.glUniform1f(mLift, frameLift); GLES20.glUniform1f(mOpacity, opacity);
         GLES20.glEnable(GLES20.GL_DEPTH_TEST); GLES20.glDepthMask(false);
         GLES20.glEnable(GLES20.GL_STENCIL_TEST); GLES20.glStencilMask(0);
         GLES20.glStencilOp(GLES20.GL_KEEP, GLES20.GL_KEEP, GLES20.GL_KEEP);
@@ -431,10 +594,10 @@ final class NavGlLayer {
     private boolean markerOcclusion;
     private float[] frameCamera;
     private float frameLift;
-    private int markerDepthProgram, mSize, mCam, mInv, mLift, mRadius, mTex;
+    private int markerDepthProgram, mSize, mCam, mInv, mLift, mRadius, mTex, mOpacity;
     private static final String MFS = "#version 300 es\nprecision highp float; uniform sampler2D uTex; uniform vec2 uSize;"
-            + "uniform mat4 uCam; uniform mat4 uInv; uniform float uLift; in vec2 vAux; in float vDisk; out vec4 o;"
-            + "void main(){ vec4 t=texture(uTex,vAux); if(t.a<=0.0) discard;"
+            + "uniform mat4 uCam; uniform mat4 uInv; uniform float uLift; uniform float uOpacity; in vec2 vAux; in float vDisk; out vec4 o;"
+            + "void main(){ vec4 t=texture(uTex,vAux)*uOpacity; if(t.a<=0.0) discard;"
             + "vec2 n=gl_FragCoord.xy/uSize*2.0-1.0; vec4 a=uInv*vec4(n,-1.0,1.0); vec4 b=uInv*vec4(n,1.0,1.0);"
             + "a/=a.w; b/=b.w; float d=b.z-a.z; float tt=abs(d)<1e-6?1.0:(uLift-a.z)/d;"
             + "vec4 c=uCam*vec4(mix(a.xyz,b.xyz,tt),1.0); gl_FragDepth=clamp(c.z/c.w*0.5+0.5,0.0,1.0); o=t; }";
@@ -450,13 +613,14 @@ final class NavGlLayer {
         mSize = GLES20.glGetUniformLocation(p, "uSize"); mCam = GLES20.glGetUniformLocation(p, "uCam");
         mInv = GLES20.glGetUniformLocation(p, "uInv"); mLift = GLES20.glGetUniformLocation(p, "uLift");
         mRadius = GLES20.glGetUniformLocation(p, "uRadius"); mTex = GLES20.glGetUniformLocation(p, "uTex");
+        mOpacity = GLES20.glGetUniformLocation(p, "uOpacity");
         markerDepthProgram = p;
         DiagLog.log("iosnav gl-layer puck-behind-buildings program ready");
     }
 
-    private void retireTextures(DrawList list) {
+    private void retireTextures(DrawList... lists) {
         IdentityHashMap<Bitmap, Boolean> retained = new IdentityHashMap<>();
-        for (Item item : list.items) if (item instanceof Marker) {
+        for (DrawList list : lists) for (Item item : list.items) if (item instanceof Marker) {
             retained.put(((Marker) item).image, Boolean.TRUE);
             if (((Marker) item).occluded != null) retained.put(((Marker) item).occluded, Boolean.TRUE);
         }
@@ -475,9 +639,9 @@ final class NavGlLayer {
             + "void main(){ vec2 p=aPos; if(uMode==0) p+=aAux*uRadius;"
             + "gl_Position=vec4(p.x/uSize.x*2.0-1.0,1.0-p.y/uSize.y*2.0,0.0,1.0); vAux=aAux; vDisk=aDisk; }";
     private static final String FS = "precision mediump float; uniform mediump int uMode; uniform vec4 uColor;"
-            + "uniform sampler2D uTex; varying mediump vec2 vAux; varying mediump float vDisk;"
-            + "void main(){ if(uMode==1){gl_FragColor=texture2D(uTex,vAux);return;}"
-            + "if(vDisk>0.5 && dot(vAux,vAux)>1.0)discard; gl_FragColor=uColor; }";
+            + "uniform sampler2D uTex; uniform float uOpacity; varying mediump vec2 vAux; varying mediump float vDisk;"
+            + "void main(){ if(uMode==1){gl_FragColor=texture2D(uTex,vAux)*uOpacity;return;}"
+            + "if(vDisk>0.5 && dot(vAux,vAux)>1.0)discard; gl_FragColor=uColor*uOpacity; }";
 
     private void init() {
         int vs = shader(GLES20.GL_VERTEX_SHADER, VS), fs = 0;
@@ -492,7 +656,7 @@ final class NavGlLayer {
         if (ok[0] == 0) throw new IllegalStateException("Nav GL link: " + GLES20.glGetProgramInfoLog(program));
         uSize = GLES20.glGetUniformLocation(program, "uSize"); uRadius = GLES20.glGetUniformLocation(program, "uRadius");
         uMode = GLES20.glGetUniformLocation(program, "uMode"); uColor = GLES20.glGetUniformLocation(program, "uColor");
-        uTex = GLES20.glGetUniformLocation(program, "uTex");
+        uTex = GLES20.glGetUniformLocation(program, "uTex"); uOpacity = GLES20.glGetUniformLocation(program, "uOpacity");
         GLES30.glGenVertexArrays(1, ok, 0); vao = ok[0]; GLES30.glBindVertexArray(vao);
         GLES20.glGenBuffers(1, ok, 0); vbo = ok[0]; GLES20.glGenBuffers(1, ok, 0); ebo = ok[0];
         for (int i = 0; i < 3; i++) GLES20.glEnableVertexAttribArray(i);

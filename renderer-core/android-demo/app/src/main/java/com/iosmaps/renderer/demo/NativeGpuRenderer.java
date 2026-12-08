@@ -42,6 +42,8 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
      * UI row-major keys determine membership; nearest world copies are used only for hold diagnostics.
      * Visual: all required tiles promote together. Verification: host parse/source checks, UI untested. */
     static final class Scene {
+        private static final java.util.concurrent.atomic.AtomicLong IDS = new java.util.concurrent.atomic.AtomicLong();
+        final long id;
         final Tile[] tiles;
         final TileStore.SceneDemand demand;
         final Tile[] required;
@@ -59,6 +61,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         final SatelliteTiles.Placement[] satelliteTiles;
         Scene(Tile[] tiles, double x, double y, double unit, float density, float pitch, int mode, float bearing,
                 boolean appleColors, SatelliteTiles.Placement[] satelliteTiles) {
+            id = IDS.incrementAndGet();
             this.tiles = tiles; this.x = x; this.y = y; this.unit = unit; this.density = density;
             this.pitch = pitch; this.mode = mode; this.bearing = bearing; this.appleColors = appleColors;
             this.satelliteTiles = satelliteTiles;
@@ -73,6 +76,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             }
         }
         Scene(Scene camera, Tile[] tiles) {
+            id = camera.id; // held tile cohorts retain the captured camera/scene publication identity
             this.tiles = tiles; demand = camera.demand; required = camera.required;
             x = camera.x; y = camera.y; unit = camera.unit; density = camera.density;
             pitch = camera.pitch; mode = camera.mode; bearing = camera.bearing;
@@ -152,6 +156,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
     private final float[] widths = new float[2];
     private long owner, frame;
     private int width, height;
+    private long overlayFrame, surfaceGeneration;
     private boolean failed;
     // Purpose: one live terrain choice for the whole GL frame, including flat-copy
     // suppression and model bases. Invocation: MODE_3D + TESTAPP_TERRAIN (default 1).
@@ -178,14 +183,15 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
     // Failure is visible in the host's existing status label, with no silent fallback.
     // Verification: AOSP lifecycle source reviewed; Android lifecycle test pending.
     @Override public void onSurfaceCreated(GL10 gl, EGLConfig config) {
-        abandon(); failed = false;
+        abandon(); failed = false; surfaceGeneration++;
         glass.contextLost();
         nav.contextLost();
         try { System.loadLibrary("iosmaps_renderer"); owner = create(); }
         catch (RuntimeException | UnsatisfiedLinkError error) { fail(error); }
     }
     @Override public void onSurfaceChanged(GL10 gl, int w, int h) {
-        width = w; height = h;
+        width = w; height = h; surfaceGeneration++;
+        nav.publishHits(null);
         if (!benchDone && owner != 0 && !failed) {   // DEBUG: once per process, measures this phone's GPU upload speed
             benchDone = true;
             try {
@@ -210,19 +216,60 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
     // Frosted glass under the round nav buttons (GlassBlurPass): blurred last, after the road names, on every frame.
     final GlassBlurPass glass = new GlassBlurPass();
     final NavGlLayer nav = new NavGlLayer();
-    // Purpose/Invocation: one camera instant for map, navigation and glass, per GL callback.
-    // Contract: capture scene once; holdOrSwitch may replace tiles but copies this camera.
-    // Visual: map-pinned navigation is composited before the glass backdrop is sampled.
-    // Verification: projection JVM test and javac; device presentation not exercised.
+    /** Purpose: compose both overlay channels from one captured map scene/native camera/viewport.
+     * Invocation: on-demand GL callback. Contract: both immutable lists are captured once, map draws first,
+     * copyCamera reads that native draw's matrix, nav then browse execute before glass, and hit geometry is
+     * published only after those passes return. IDs label completed draws, never displayed-buffer fences.
+     * Verification: draw-order/matrix/channel checks; device composition is separate acceptance work. */
     @Override public void onDrawFrame(GL10 gl) {
+        PickRequest pick = pendingPick.getAndSet(null);
         Scene s = scene;
-        NavGlLayer.DrawList navigation = nav.snapshot();
+        NavGlLayer.DrawList navigation = nav.snapshot(), browse = nav.browseSnapshot();
         drawMapFrame(gl, s);
-        if (failed || owner == 0 || width <= 0 || height <= 0) return;
-        try { nav.draw(s, navigation, width, height, labelCamera); }   // same camera that produced this frame's building depth
-        catch (RuntimeException error) { DiagLog.log("iosnav gl-layer failed: " + error); fail(error); return; }
-        glass.draw(width, height, s == null ? 3f : s.density);
+        if (failed || owner == 0 || width <= 0 || height <= 0 || s == null) {
+            if (pick != null) pendingPick.compareAndSet(null, pick);
+            return;
+        }
+        try {
+            copyCamera(owner, labelCamera); // native cameraPx, after this map pass; never rebuild it in Java
+            NavGlLayer.Frame context = new NavGlLayer.Frame(s, ++overlayFrame, surfaceGeneration, width, height, labelCamera);
+            NavGlLayer.HitFrame hits = nav.draw(context, navigation, browse);
+            glass.draw(width, height, s.density);
+            nav.publishHits(hits);
+            if (pick != null) {
+                if (s.id >= pick.sceneId && browse.generation >= pick.browseGeneration) pick.callback.accept(hits);
+                else {
+                    pendingPick.compareAndSet(null, pick);
+                    Runnable again = renderAgain;
+                    if (again != null) again.run();
+                }
+            }
+        } catch (RuntimeException error) {
+            nav.publishHits(null);
+            if (pick != null) pendingPick.compareAndSet(null, pick);
+            NavGlLayer.trace("map overlay failed: " + error); fail(error);
+        }
     }
+
+    /** Purpose: one latest confirmed-tap request, bound to at least the UI-published camera and browse revision.
+     * Invocation: NativeMapView after flushing current scene/browse data. Contract: nonblocking atomic exchange;
+     * renderer services it with the same HitFrame used for its draw. No UI/GL lock, spin or synthetic projection.
+     * Context failure retains the request for a future valid draw; host tickets invalidate detached callbacks.
+     * Verification: request/capture ordering and lifecycle review. */
+    private static final class PickRequest {
+        final long sceneId, browseGeneration;
+        final Consumer<NavGlLayer.HitFrame> callback;
+        PickRequest(long sceneId, long browseGeneration, Consumer<NavGlLayer.HitFrame> callback) {
+            this.sceneId = sceneId; this.browseGeneration = browseGeneration; this.callback = callback;
+        }
+    }
+    private final java.util.concurrent.atomic.AtomicReference<PickRequest> pendingPick =
+            new java.util.concurrent.atomic.AtomicReference<>();
+    void requestBrowseHit(Consumer<NavGlLayer.HitFrame> callback) {
+        Scene value = scene;
+        pendingPick.set(new PickRequest(value == null ? 0 : value.id, nav.browseSnapshot().generation, callback));
+    }
+    void cancelBrowseHit() { pendingPick.set(null); }
 
     private void drawMapFrame(GL10 gl, Scene value) {
         if (failed || owner == 0 || width <= 0 || height <= 0) return;

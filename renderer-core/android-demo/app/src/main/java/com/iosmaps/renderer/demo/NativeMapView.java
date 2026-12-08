@@ -672,6 +672,24 @@ public final class NativeMapView extends GLSurfaceView {
      * Visual: navigation is inside the map surface, below glass. Verification: javac only. */
     void setNavDrawList(NavGlLayer.DrawList list) { gpu.nav.submit(list); requestRender(); }
 
+    /** Purpose: separately owned immutable browse channel, sharing the existing GL executor and map frame.
+     * Invocation: NativeMarkerLayer coalesced setter/fade publications. Contract: never overwrite navigation;
+     * artwork/list changes wake an otherwise stationary map. Verification: channel/caller source checks. */
+    void setBrowseDrawList(NavGlLayer.DrawList list) { gpu.nav.submitBrowse(list); requestRender(); }
+    NavGlLayer.HitFrame browseHitFrame() { return gpu.nav.hitSnapshot(); }
+
+    /** Purpose: request confirmed-tap geometry from a draw at or after the current UI camera publication.
+     * Invocation: UI browse picker. Contract: capture current camera without tile replanning, then return on UI;
+     * the callback contains frame geometry only. No UI projection or claim of displayed-buffer synchronization.
+     * Verification: same-frame request ordering and caller review; real touch delivery requires device acceptance. */
+    void requestBrowseHit(Consumer<NavGlLayer.HitFrame> callback) {
+        if (getWidth() <= 0 || getHeight() <= 0) return; // no coordinate space exists before first layout
+        publishFrame(false);
+        gpu.requestBrowseHit(frame -> post(() -> callback.accept(frame)));
+        requestRender();
+    }
+    void cancelBrowseHit() { gpu.cancelBrowseHit(); }
+
     static double worldX(double lng) { return (lng + 180.0) / 360.0 * 4096.0; }
     static double worldY(double lat) {
         double s = Math.sin(Math.toRadians(Math.max(-85.0511, Math.min(85.0511, lat))));
