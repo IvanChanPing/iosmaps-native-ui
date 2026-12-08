@@ -114,6 +114,9 @@ class MainActivity : ComponentActivity() {
     private val userPositionCache by lazy { UserPositionCache(applicationContext) }
     private val cachedUserProvider: () -> Pair<Double, Double>? = { userPositionCache.position }
     private var browseLocationIcon: Bitmap? = null // immutable after off-main assembly; never recycled after publication
+    private var browseLocationOccludedIcon: Bitmap? = null // same disc/anchor, with nav's hidden face colour and alpha
+    private var browseLocationArtworkGeneration = 0L // stale worker results cannot replace a newer rule pair
+    private var browseLocationArtworkJob: kotlinx.coroutines.Job? = null // latest rules replace pending assembly
     private var browseLocationMarker: NativeMarker? = null // decorative, unrelated to search/card selection
     private val directionsLocationOwner = Any()
     private var returningFromLocationSettings = false
@@ -179,6 +182,7 @@ class MainActivity : ComponentActivity() {
         Directions.onStartNavigation = goHandler
         val mv = NativeMapHost(this).also { mapView = it }
         val map = NativeSlice1Map(mv).also { googleMap = it }
+        mv.setOnRulesChanged { loadBrowseLocationIcon() } // existing attached rule observer, including a stationary map
         loadBrowseLocationIcon()
         map.onUserTouch = { cancelPlaceFlight("gesture") }
         map.restoreCamera(savedInstanceState)
@@ -1214,34 +1218,52 @@ class MainActivity : ComponentActivity() {
     }
 
     /** My Location (browse): reuse ios_puck_circle.png and NavMapOverlay.drawCarDisc's r84/r77 geometry.
-     * Invocation: once after host creation. Decode and assembly run on IO; publish only the immutable result.
-     * Lifecycle cancellation prevents late publication; completion reads the current fix/trip state.
-     * Native guidance keeps its driving arrow and size. Acceptance: compare rim/shadow at phone density. */
+     * Invocation: host creation and its existing live-rule observer. Decode/assembly run on IO; publish an
+     * immutable pair together. Cancellation prevents stale artwork publication; current fix/trip state wins.
+     * Hidden art shares NAV_PUCK_OCCLUDED_CIRCLE_COLOR / NAV_PUCK_OCCLUDED_ALPHA with nav; normal LiveTune
+     * size/colour and location ownership are unchanged. Whole-disc alpha is baked once, including rim/shadow. */
     private fun loadBrowseLocationIcon() {
+        val generation = ++browseLocationArtworkGeneration
+        browseLocationArtworkJob?.cancel()
         val diameter = LiveTune.browseLocationDiameterDp.coerceIn(1f, 64f) * resources.displayMetrics.density
         val color = LiveTune.browseLocationColor
+        val rules = com.iosmaps.rea.flyover.FlyoverRules
+        val occCircle = rules.dbl("NAV_PUCK_OCCLUDED_CIRCLE_COLOR", 0xFF719DDFL.toDouble()).toLong().toInt()
+        val occAlpha = (255f * rules.dbl("NAV_PUCK_OCCLUDED_ALPHA", 0.6).coerceIn(0.0, 1.0).toFloat()).roundToInt()
         val appAssets = applicationContext.assets
-        lifecycleScope.launch {
+        browseLocationArtworkJob = lifecycleScope.launch {
             try {
-                val icon = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                val icons = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                     val art = appAssets.open("ios_puck_circle.png").use {
                         android.graphics.BitmapFactory.decodeStream(it)
                     } ?: throw java.io.IOException("puck-circle decode returned null")
                     // Existing 192px artwork: outer disc r84, blue face r77; preserve the original shadow.
                     val side = kotlin.math.ceil((diameter * 192f / 168f).toDouble()).toInt()
-                    val raster = Bitmap.createBitmap(side, side, Bitmap.Config.ARGB_8888)
-                    val canvas = Canvas(raster)
-                    val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-                    canvas.drawBitmap(art, null, android.graphics.RectF(0f, 0f, side.toFloat(), side.toFloat()), paint)
-                    paint.color = color
-                    canvas.drawCircle(side / 2f, side / 2f, side * 77f / 192f, paint)
-                    val immutable = raster.copy(Bitmap.Config.ARGB_8888, false)
-                        ?: throw java.io.IOException("puck-circle copy returned null")
-                    art.recycle(); raster.recycle() // only unpublished temporary images
-                    immutable
+                    fun disc(circle: Int, opacity: Int): Bitmap {
+                        val raster = Bitmap.createBitmap(side, side, Bitmap.Config.ARGB_8888)
+                        try {
+                            val canvas = Canvas(raster)
+                            val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+                            val save = if (opacity < 255) canvas.saveLayerAlpha(null, opacity) else -1
+                            canvas.drawBitmap(art, null, android.graphics.RectF(0f, 0f, side.toFloat(), side.toFloat()), paint)
+                            paint.color = circle
+                            canvas.drawCircle(side / 2f, side / 2f, side * 77f / 192f, paint)
+                            if (save >= 0) canvas.restoreToCount(save)
+                            return raster.copy(Bitmap.Config.ARGB_8888, false)
+                                ?: throw java.io.IOException("puck-circle copy returned null")
+                        } finally {
+                            raster.recycle() // only unpublished temporary images
+                        }
+                    }
+                    try {
+                        disc(color, 255) to disc(occCircle, occAlpha)
+                    } finally {
+                        art.recycle() // decoded source is never published
+                    }
                 }
-                if (isFinishing || isDestroyed) return@launch
-                browseLocationIcon = icon
+                if (isFinishing || isDestroyed || generation != browseLocationArtworkGeneration) return@launch
+                browseLocationIcon = icons.first
+                browseLocationOccludedIcon = icons.second
                 updateBrowseLocation()
             } catch (e: java.io.IOException) {
                 DiagLog.post("browse location artwork unavailable: " + e.javaClass.simpleName)
@@ -1271,6 +1293,8 @@ class MainActivity : ComponentActivity() {
             it.setAnchor(0.5f, 0.5f); it.rotation = 0f; it.isClickable = false; it.title = "My Location"
             browseLocationMarker = it
         }
+        marker.setIcon(icon)
+        marker.setOccludedIcon(browseLocationOccludedIcon)
         marker.setPosition(fix.first, fix.second)
         marker.isVisible = true
     }
@@ -1347,8 +1371,10 @@ class MainActivity : ComponentActivity() {
         Directions.unbindLocation(directionsLocationOwner)
         if (Directions.onStartNavigation === goHandler) Directions.onStartNavigation = {}
         userPositionCache.close()
+        browseLocationArtworkGeneration++
+        browseLocationArtworkJob?.cancel(); browseLocationArtworkJob = null
         browseLocationMarker?.remove(); browseLocationMarker = null
-        browseLocationIcon = null // release by reachability, never recycle an image after publication
+        browseLocationIcon = null; browseLocationOccludedIcon = null // release by reachability, never recycle published images
         // Cancel pin callbacks before releasing the native host; later pin updates become no-ops.
         if (PlaceSearch.onMarkedChanged === markedPinsChanged) PlaceSearch.onMarkedChanged = {}
         markedPinsChanged = null

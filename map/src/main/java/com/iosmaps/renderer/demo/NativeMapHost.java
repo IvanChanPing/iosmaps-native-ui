@@ -145,6 +145,7 @@ public final class NativeMapHost extends FrameLayout {
     public void restoreCamera(Bundle state) { map.restoreCamera(state); }
     /** Releases tile work; does not end a live NavSession trip (same split as MapActivity.onDestroy). */
     public void release() {
+        overlay.setOnRulesChanged(null); // release the app artwork callback with this host
         cancelAnimation(true); cancelBrowseFade(); markers.release();
         navView.release();   // MapActivity.onDestroy: stops TTS/clock; a LIVE trip keeps running in NavService
         reinstallCameraHook();
@@ -306,6 +307,9 @@ public final class NativeMapHost extends FrameLayout {
      * Verification: startup/source wiring; collector receipt requires a diagnostics-enabled run. */
     public static void setMarkerDiagnostics(java.util.function.Consumer<String> sink) { NavGlLayer.setDiagnostics(sink); }
 
+    /** UI rule notification for browse artwork; the overlay owns observation, null removes the callback.
+     * Host release clears it; app work remains lifecycle-owned and never executes on GL. */
+    public void setOnRulesChanged(Runnable listener) { overlay.setOnRulesChanged(listener); }
     public void setCameraListener(CameraListener l) { cameraListener = l; }
     public void setLongPressListener(LongPressListener l) { longPressListener = l; }
     public void setTapListener(TapListener l) { tapListener = l; }

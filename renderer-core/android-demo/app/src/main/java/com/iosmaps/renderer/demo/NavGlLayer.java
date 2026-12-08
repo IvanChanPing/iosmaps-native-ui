@@ -5,6 +5,8 @@ import android.opengl.GLES20;
 import android.opengl.GLES30;
 import android.opengl.GLUtils;
 
+import com.iosmaps.rea.flyover.FlyoverRules;
+
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.ArrayList;
@@ -22,7 +24,8 @@ import java.util.Map;
  * Uses GLES20 drawing/shaders; the host already requires GLES3, so GLES30 VAO isolation avoids
  * corrupting native attribute pointers. Restores every touched GL state, even on failure.
  * Visual: pixel-width strokes, upright billboards and browse ground discs with explicit anchors;
- * nav course/ground-badge policies are retained. Browse geometry uses z=0 without depth occlusion.
+ * nav course/ground-badge policies are retained. Browse geometry uses z=0; optional occluded artwork
+ * opts markers, including ground discs, into the existing building/tree depth test.
  * Verification: shared projection JVM tests, source invariants and API37 javac. Device/GPU
  * rendering and Canvas-vs-GL edge filtering have not been exercised by those tests.
  */
@@ -200,7 +203,12 @@ final class NavGlLayer {
         /** The facade publishes geometry as a boolean so renderer-core has no dependency on its public enum. */
         Marker(Bitmap image, double lat, double lng, float ax, float ay, float opacity, float screenRotation,
                long id, boolean clickable, boolean groundDisc) {
-            this(image, lat, lng, ax, ay, 0, 0, Double.NaN, false, null, opacity, screenRotation, id, clickable, groundDisc);
+            this(image, lat, lng, ax, ay, opacity, screenRotation, id, clickable, groundDisc, null);
+        }
+        /** Browse artwork uses the nav marker's existing optional hidden-image contract; null stays on top. */
+        Marker(Bitmap image, double lat, double lng, float ax, float ay, float opacity, float screenRotation,
+               long id, boolean clickable, boolean groundDisc, Bitmap occluded) {
+            this(image, lat, lng, ax, ay, 0, 0, Double.NaN, false, occluded, opacity, screenRotation, id, clickable, groundDisc);
         }
         private Marker(Bitmap image, double lat, double lng, float ax, float ay, float ox, float oy, double course,
                        boolean ground, Bitmap occluded, float opacity, float screenRotation, long id, boolean clickable,
@@ -228,8 +236,13 @@ final class NavGlLayer {
         DrawList(boolean enabled, List<Item> items, float occlusionMinZ, float occlusionLiftPx) {
             this(enabled, items, occlusionMinZ, occlusionLiftPx, 1f, false, IDS.incrementAndGet());
         }
+        /** UI-only browse publication: share nav's zoom gate/lift hooks; artwork still opts in per marker. */
         DrawList(boolean enabled, List<Item> items, float alpha, boolean tappable, long generation) {
-            this(enabled, items, Float.NaN, 0f, alpha, tappable, generation);
+            this(enabled, items,
+                    FlyoverRules.INSTANCE.dbl("NAV_ROUTE_OCCLUSION", 1d) > 0d
+                            ? (float) FlyoverRules.INSTANCE.dbl("NAV_ROUTE_OCCLUDED_MIN_Z", 15d) : Float.NaN,
+                    (float) FlyoverRules.INSTANCE.dbl("NAV_ROUTE_DEPTH_LIFT_PX", 2d),
+                    alpha, tappable, generation);
         }
         private DrawList(boolean enabled, List<Item> items, float occlusionMinZ, float occlusionLiftPx,
                          float alpha, boolean tappable, long generation) {
@@ -623,14 +636,22 @@ final class NavGlLayer {
                     groundScreen[4], groundScreen[5]}, 0));
         }
         if (!(opacity > 0f)) return;
-        textureFor(m.image);
+        int normal = textureFor(m.image);
         ensureScratch(112); scratch.clear(); scratch.asFloatBuffer().put(groundQuad); scratch.limit(112);
         GLES20.glBufferData(GLES20.GL_ARRAY_BUFFER, 112, scratch, GLES20.GL_STREAM_DRAW);
         GLES20.glVertexAttribPointer(0, 4, GLES20.GL_FLOAT, false, 28, 0);
         GLES20.glVertexAttribPointer(1, 2, GLES20.GL_FLOAT, false, 28, 16);
         GLES20.glVertexAttribPointer(2, 1, GLES20.GL_FLOAT, false, 28, 24);
-        GLES20.glUniform1f(uOpacity, opacity); GLES20.glUniform1i(uMode, 2);
-        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4); vertices += 4; markers++;
+        if (markerOcclusion && m.occluded != null) {
+            // Keep the original clip XYZW/UVs; MFS changes only test depth to nav's lifted ground plane.
+            depthMarker(normal, textureFor(m.occluded), frame.width, frame.height, opacity, true);
+            if (sampleDiagnostics) groundDiagnostic += "\nbrowseLocationOcclusion active draw=" + frame.id
+                    + " id=" + m.id + " liftPx=" + frameLift + " passes=ALWAYS/LEQUAL/GREATER";
+        } else {
+            GLES20.glUniform1f(uOpacity, opacity); GLES20.glUniform1i(uMode, 2);
+            GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
+        }
+        vertices += 4; markers++;
     }
 
     /** Purpose: GL texture for retained marker artwork (created once, bound to unit 0). */
@@ -655,8 +676,14 @@ final class NavGlLayer {
      * front (GREATER). The quad's ground depth is recovered per fragment by MFS (the puck lies on the map).
      * Verification: javac only; GPU/device behaviour UNVERIFIED. */
     private void depthMarker(int normal, int hidden, int w, int h, float opacity) {
+        depthMarker(normal, hidden, w, h, opacity, false);
+    }
+    /** Same three passes and MFS for both layouts. Nav keeps screen XY; browse discs retain clip W.
+     * Invocation: GL with the caller's existing vertex pointers; no depth/stencil writes or bitmap work. */
+    private void depthMarker(int normal, int hidden, int w, int h, float opacity, boolean groundDisc) {
         if (markerDepthProgram == 0) initMarkerDepth();
         GLES20.glUseProgram(markerDepthProgram);
+        GLES20.glUniform1i(mGroundDisc, groundDisc ? 1 : 0);
         GLES20.glUniform2f(mSize, w, h); GLES20.glUniform1f(mRadius, 0f); GLES20.glUniform1i(mTex, 0);
         GLES20.glUniformMatrix4fv(mCam, 1, false, frameCamera, 0);
         GLES20.glUniformMatrix4fv(mInv, 1, false, inverse, 0);
@@ -677,7 +704,13 @@ final class NavGlLayer {
     private boolean markerOcclusion;
     private float[] frameCamera;
     private float frameLift;
-    private int markerDepthProgram, mSize, mCam, mInv, mLift, mRadius, mTex, mOpacity;
+    private int markerDepthProgram, mSize, mCam, mInv, mLift, mRadius, mTex, mOpacity, mGroundDisc;
+    // Marker-only vertex adapter: the route's DVS and the shared MFS depth reconstruction stay unchanged.
+    private static final String MVS = "#version 300 es\nlayout(location=0) in vec4 aPos; layout(location=1) in vec2 aAux;"
+            + "layout(location=2) in float aDisk; uniform vec2 uSize; uniform float uRadius; uniform int uGroundDisc;"
+            + "out vec2 vAux; out float vDisk; void main(){ if(uGroundDisc!=0) gl_Position=aPos;"
+            + "else { vec2 p=aPos.xy+aAux*uRadius; gl_Position=vec4(p.x/uSize.x*2.0-1.0,1.0-p.y/uSize.y*2.0,0.0,1.0); }"
+            + "vAux=aAux; vDisk=aDisk; }";
     private static final String MFS = "#version 300 es\nprecision highp float; uniform sampler2D uTex; uniform vec2 uSize;"
             + "uniform mat4 uCam; uniform mat4 uInv; uniform float uLift; uniform float uOpacity; in vec2 vAux; in float vDisk; out vec4 o;"
             + "void main(){ vec4 t=texture(uTex,vAux)*uOpacity; if(t.a<=0.0) discard;"
@@ -685,7 +718,7 @@ final class NavGlLayer {
             + "a/=a.w; b/=b.w; float d=b.z-a.z; float tt=abs(d)<1e-6?1.0:(uLift-a.z)/d;"
             + "vec4 c=uCam*vec4(mix(a.xyz,b.xyz,tt),1.0); gl_FragDepth=clamp(c.z/c.w*0.5+0.5,0.0,1.0); o=t; }";
     private void initMarkerDepth() {
-        int vs = shader(GLES30.GL_VERTEX_SHADER, DVS), fs = 0;
+        int vs = shader(GLES30.GL_VERTEX_SHADER, MVS), fs = 0;
         try { fs = shader(GLES30.GL_FRAGMENT_SHADER, MFS); }
         catch (RuntimeException error) { GLES20.glDeleteShader(vs); throw error; }
         int p = GLES20.glCreateProgram();
@@ -697,6 +730,7 @@ final class NavGlLayer {
         mInv = GLES20.glGetUniformLocation(p, "uInv"); mLift = GLES20.glGetUniformLocation(p, "uLift");
         mRadius = GLES20.glGetUniformLocation(p, "uRadius"); mTex = GLES20.glGetUniformLocation(p, "uTex");
         mOpacity = GLES20.glGetUniformLocation(p, "uOpacity");
+        mGroundDisc = GLES20.glGetUniformLocation(p, "uGroundDisc");
         markerDepthProgram = p;
         DiagLog.log("iosnav gl-layer puck-behind-buildings program ready");
     }

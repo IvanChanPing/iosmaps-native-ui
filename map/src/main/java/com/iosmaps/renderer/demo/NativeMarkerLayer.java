@@ -33,7 +33,7 @@ public final class NativeMarkerLayer extends View {
         private final NativeMarkerLayer layer;
         private final long seq;
         private double lat, lng;
-        private Bitmap icon;
+        private Bitmap icon, occludedIcon;
         private Geometry geometry = Geometry.BILLBOARD;
         private float anchorX = 0.5f, anchorY = 1f, alpha = 1f, rotation, zIndex;
         private boolean visible = true, clickable = true, infoWindow, removed;
@@ -48,6 +48,10 @@ public final class NativeMarkerLayer extends View {
         public void setPosition(double lat, double lng) { this.lat = lat; this.lng = lng; layer.changed(false); }
         public Bitmap getIcon() { return icon; }
         public void setIcon(Bitmap icon) { this.icon = icon; layer.changed(false); }
+        /** Optional same-size/anchor artwork behind buildings. UI publication freezes it exactly like icon.
+         * Null preserves always-on-top rendering; the layer never recycles published normal or hidden pixels. */
+        public Bitmap getOccludedIcon() { return occludedIcon; }
+        public void setOccludedIcon(Bitmap icon) { occludedIcon = icon; layer.changed(false); }
         /** UI-thread geometry publication; ground corners use bitmap pixels / frame unit, with no screen sway.
          * Verification: literal-patch and projection arithmetic checks; this setter owns no location state. */
         public Geometry getGeometry() { return geometry; }
@@ -258,7 +262,7 @@ public final class NativeMarkerLayer extends View {
                 if (image == null) continue;
                 items.add(new NavGlLayer.Marker(image, m.lat, longitude(m.lng), m.anchorX, m.anchorY,
                         Math.round(m.alpha * 255f) / 255f, m.rotation, m.seq + 1, m.clickable,
-                        m.geometry == Geometry.GROUND_DISC));
+                        m.geometry == Geometry.GROUND_DISC, freeze(m.occludedIcon, live)));
             }
         }
         frozen.clear(); frozen.putAll(live); // bound defensive snapshots to live artwork, not historical frames

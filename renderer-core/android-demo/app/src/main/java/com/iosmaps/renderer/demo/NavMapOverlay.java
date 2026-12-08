@@ -44,6 +44,7 @@ final class NavMapOverlay extends View {
     private boolean flat;
     private Runnable onFollowChanged;
     private Runnable onCamera;            // compass redraw on every camera move
+    private Runnable onRulesChanged;      // optional browse artwork refresh on the existing UI rule observer
     private float publishedZoom = Float.NaN;   // zoom level the current GL draw list's route widths were built for
     private ValueAnimator glide;
     private boolean entering; private double eLat, eLng, eBear;   // nav entry glide running + its newest target (enterGlide)
@@ -71,7 +72,10 @@ final class NavMapOverlay extends View {
         @Override public void run() {
             if (!isAttachedToWindow()) return;
             Object rules = FlyoverRules.INSTANCE.getCurrent();
-            if (rules != lastRules) { lastRules = rules; publishNavigation(); invalidate(); }
+            if (rules != lastRules) {
+                lastRules = rules; publishNavigation(); invalidate();
+                if (onRulesChanged != null) onRulesChanged.run();
+            }
             postDelayed(this, RULE_CHECK_MS);
         }
     };
@@ -85,6 +89,7 @@ final class NavMapOverlay extends View {
             if (onCamera != null) onCamera.run();
             if (FlyoverRules.INSTANCE.getCurrent() != lastRules) {
                 lastRules = FlyoverRules.INSTANCE.getCurrent(); publishNavigation();
+                if (onRulesChanged != null) onRulesChanged.run();
             } else if (glLayer && session != null && !(Math.abs(zoomLevel() - publishedZoom) <= 0.05f)) {   // NaN-safe: republish if never published
                 publishNavigation();   // route width follows zoom (iOS style table); GL list carries baked widths
             }
@@ -106,6 +111,8 @@ final class NavMapOverlay extends View {
     boolean isFollowing() { return following; }
     void setOnFollowChanged(Runnable r) { onFollowChanged = r; }
     void setOnCamera(Runnable r) { onCamera = r; }
+    /** Reuse both existing rule-identity entry points; no additional poll or nav drawing change. */
+    void setOnRulesChanged(Runnable r) { onRulesChanged = r; }
     double bearingDeg() { return Math.toDegrees(map.bearingRad()); }
 
     /** Purpose: apply Map card tilt without changing arrival's independent pitch rule.
