@@ -182,7 +182,7 @@ class MainActivity : ComponentActivity() {
         Directions.onStartNavigation = goHandler
         val mv = NativeMapHost(this).also { mapView = it }
         val map = NativeSlice1Map(mv).also { googleMap = it }
-        mv.applyRefreshRate(this, com.iosmaps.rea.flyover.FlyoverRules.dbl("NATIVE_UI_HZ", 120.0).toInt()) // test app b7c28c1: 120 Hz map instead of the 60 Hz default
+        mv.applyRefreshRate(this, com.iosmaps.rea.flyover.FlyoverRules.dbl("NATIVE_UI_HZ", 90.0).toInt()) // user 2026-12-08: 90 Hz max to save battery (90 or 60 only)
         mv.setOnRulesChanged { loadBrowseLocationIcon() } // existing attached rule observer, including a stationary map
         loadBrowseLocationIcon()
         map.onUserTouch = { cancelPlaceFlight("gesture") }

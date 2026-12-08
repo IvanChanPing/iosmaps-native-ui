@@ -153,9 +153,10 @@ public final class NativeMapHost extends FrameLayout {
      * Its FrameDiag log showed the phone holding the map window at 60 Hz although it supports 60/90/120, so every frame
      * waited for a 60 Hz slot. Pins the window to the display mode with {@code hz} at the current resolution
      * (preferredDisplayModeId) and asks the map surface for the same rate. Invocation: MainActivity.onCreate, UI thread;
-     * hz comes from live hook NATIVE_UI_HZ (default 120, 0 = leave the system default). Logs "refreshRate pick/now". */
+     * hz comes from live hook NATIVE_UI_HZ (default 90; anything above 60 becomes 90, 60 or below becomes 60, 0 = system default). Logs "refreshRate pick/now". */
     public void applyRefreshRate(android.app.Activity activity, int hz) {
         if (hz <= 0) return;
+        hz = hz > 60 ? 90 : 60;   // user 2026-12-08: 90 Hz is the fastest (battery); only 90 or 60
         android.hardware.display.DisplayManager dm = activity.getSystemService(android.hardware.display.DisplayManager.class);
         android.view.Display display = dm == null ? null : dm.getDisplay(android.view.Display.DEFAULT_DISPLAY);
         int modeId = 0;
