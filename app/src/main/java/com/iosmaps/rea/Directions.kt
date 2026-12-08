@@ -100,7 +100,7 @@ import java.time.format.DateTimeFormatter
  * are not supported for TRANSIT travel mode", so the sheet says so instead of requesting).
  */
 data class Stop(val name: String, val placeId: String?, val uid: Long = nextStopUid++,
-    val lat: Double? = null, val lon: Double? = null) // placeId null = Your Location; lat/lon = marked spot (isMarkedId)
+    val lat: Double? = null, val lon: Double? = null) // placeId null = Your Location; coordinates also retained for Apple picks
 private var nextStopUid = 1L
 enum class TravelMode(val api: String?, val icon: Int, val label: String) {
     Drive("DRIVE", R.drawable.sf_car_fill, "Drive"),
@@ -185,6 +185,8 @@ object Directions {
     var addingStop by mutableStateOf(false); private set
     val stopSuggestions = mutableStateListOf<PlaceSuggestion>()
     private var suggestGen = 0
+    /** Add Stop's grey status line; owned by its suggestion generation, separate from route status. */
+    var stopSearchStatus by mutableStateOf<String?>(null); private set
     /** MainActivity redraws route lines + camera whenever routes / selection / open state change. */
     var onRoutesChanged: () -> Unit = {}
     /** GO hand-off: MainActivity turns the shared map into turn-by-turn in place (no new screen, user 2026-12-01). */
@@ -278,11 +280,39 @@ object Directions {
         DiagLog.post("dir close"); gen++; place = null; departAtMs = 0L; hideStaleRoutes = false; routes.clear(); status = DirectionsStatus.Idle; endAddStop(); onRoutesChanged()
     }
 
-    fun beginAddStop() { DiagLog.post("dir addStop begin"); addingStop = true; stopSuggestions.clear() }
-    fun endAddStop() { suggestGen++; addingStop = false; stopSuggestions.clear() }
+    fun beginAddStop() { DiagLog.post("dir addStop begin"); addingStop = true; stopSuggestions.clear(); stopSearchStatus = null }
+    fun endAddStop() { suggestGen++; addingStop = false; stopSuggestions.clear(); stopSearchStatus = null }
+
+    /** Purpose: resolve typed Apple picks before storing a stop. Invocation: Add Stop row/Recents.
+     * Contract: ADDRESS uses its centre, BUSINESS uses lookup, QUERY lists search results for an explicit pick.
+     * Snapshot bias on main; worker lookup, generation-guarded main publication. Never submit Apple IDs to Google.
+     * Visual: Searching/No Results/Search failed in the same sheet. Verification: wire and source callers. */
     fun addStop(s: PlaceSuggestion) {
-        val id = s.placeId ?: return
-        stops.add(Stop(s.main, id)); DiagLog.post("dir addStop n=${stops.size}"); endAddStop(); fetch()
+        if (!addingStop) return
+        val g = ++suggestGen
+        val region = AppleSearch.region(PlaceSearch.biasProvider())
+        stopSearchStatus = "Searching…"
+        Thread {
+            val matches = if (s.placeId == null) AppleSearch.search(s.full, region)?.map { record ->
+                val p = record.place
+                PlaceSuggestion(p.id, p.name, p.address, p.name, resolvedPlace = p)
+            } else null
+            val resolved = if (s.placeId != null) s.resolvedPlace ?: PlaceSearch.resolveNavigationPlace(s.placeId) else null
+            main.post {
+                if (g != suggestGen || !addingStop) return@post
+                if (s.placeId == null) {
+                    stopSuggestions.clear(); stopSuggestions.addAll(matches.orEmpty())
+                    stopSearchStatus = when { matches == null -> "Search failed"; matches.isEmpty() -> "No Results"; else -> null }
+                    DiagLog.post("dir apple stop query n=" + (matches?.size ?: 0))
+                } else if (resolved == null) {
+                    stopSearchStatus = "Search failed"
+                    DiagLog.post("dir apple stop lookup failed")
+                } else {
+                    stops.add(Stop(resolved.name, resolved.id, lat = resolved.lat, lon = resolved.lon))
+                    DiagLog.post("dir addStop n=" + stops.size); endAddStop(); fetch()
+                }
+            }
+        }.start()
     }
     fun removeStop(uid: Long) {
         if (stops.size <= 2) return
@@ -293,44 +323,28 @@ object Directions {
         stops.add(to, stops.removeAt(from)); DiagLog.post("dir moveStop $from->$to"); fetch()
     }
 
-    /** Add Stop search: Places autocomplete (same contract as PlaceSearch.autocomplete), debounced 250 ms. */
+    /** Purpose/Invocation: debounced Add Stop typing uses the same Apple decoder as main search.
+     * Contract: map snapshot on main; worker HTTP; query/close/pick invalidates delayed replies.
+     * Visual: existing suggestion rows plus a grey status line. Verification: source/wire; no UI run. */
     fun suggestStops(query: String) {
         val g = ++suggestGen
         val q = query.trim()
-        if (q.isEmpty()) { stopSuggestions.clear(); return }
+        if (q.isEmpty()) { stopSuggestions.clear(); stopSearchStatus = null; return }
+        val region = AppleSearch.region(PlaceSearch.biasProvider())
+        stopSearchStatus = "Searching…"
         main.postDelayed({
-            if (g != suggestGen) return@postDelayed
+            if (g != suggestGen || !addingStop) return@postDelayed
             Thread {
-                val list = autocomplete(q)
-                main.post { if (g == suggestGen) { stopSuggestions.clear(); stopSuggestions.addAll(list.take(5)) } }
+                val list = AppleSearch.autocomplete(q, region)
+                DiagLog.post("dir stop autocomplete n=" + (list?.size ?: 0) + " ok=" + (list != null) + " source=apple")
+                main.post {
+                    if (g != suggestGen || !addingStop) return@post
+                    stopSuggestions.clear(); stopSuggestions.addAll(list.orEmpty().take(5))
+                    stopSearchStatus = when { list == null -> "Search failed"; list.isEmpty() -> "No Results"; else -> null }
+                }
             }.start()
         }, 250)
     }
-
-    private fun autocomplete(q: String): List<PlaceSuggestion> = try {
-        val body = JSONObject().put("input", q)
-        PlaceSearch.biasProvider()?.let { (lat, lon) ->
-            body.put("locationBias", JSONObject().put("circle", JSONObject().put("center", JSONObject().put("latitude", lat).put("longitude", lon)).put("radius", 5000.0)))
-        }
-        val c = URL("https://places.googleapis.com/v1/places:autocomplete").openConnection() as HttpURLConnection
-        c.requestMethod = "POST"; c.connectTimeout = 10_000; c.readTimeout = 10_000; c.doOutput = true
-        c.setRequestProperty("Content-Type", "application/json"); c.setRequestProperty("X-Goog-Api-Key", PlaceSearch.apiKeyForRoutes())
-        c.outputStream.use { it.write(body.toString().toByteArray()) }
-        try {
-            if (c.responseCode != 200) { DiagLog.post("dir stop autocomplete http ${c.responseCode}"); emptyList() }
-            else {
-                val arr = JSONObject(c.inputStream.bufferedReader().use { it.readText() }).optJSONArray("suggestions") ?: JSONArray()
-                (0 until arr.length()).mapNotNull { i ->
-                    val pp = arr.optJSONObject(i)?.optJSONObject("placePrediction") ?: return@mapNotNull null
-                    val id = pp.optString("placeId").takeIf { it.isNotEmpty() } ?: return@mapNotNull null
-                    val sf = pp.optJSONObject("structuredFormat")
-                    val full = pp.optJSONObject("text")?.optString("text").orEmpty()
-                    PlaceSuggestion(id, sf?.optJSONObject("mainText")?.optString("text")?.takeIf { it.isNotEmpty() } ?: full,
-                        sf?.optJSONObject("secondaryText")?.optString("text")?.takeIf { it.isNotEmpty() }, full)
-                }
-            }
-        } finally { c.disconnect() }
-    } catch (e: Exception) { DiagLog.post("dir stop autocomplete failed ${e.javaClass.simpleName}"); emptyList() }
     /** Purpose/Invocation: mode-tab selection closes the Drive-only stop editor before requesting routes.
      * Contract: retained stops are preserved; autocomplete generation is invalidated, not reused by another mode.
      * Visual: original car editor returns unchanged when Drive is selected. Verification: source/syntax. */
@@ -479,16 +493,25 @@ object Directions {
         if (key.isEmpty()) { DiagLog.post("dir no API key"); return null }
         if (stops.size < 2) return emptyList()
         fun latLng(lat: Double, lon: Double) = JSONObject().put("location", JSONObject().put("latLng", JSONObject().put("latitude", lat).put("longitude", lon)))
-        fun wp(s: Stop): JSONObject = when {
-            s.placeId == null -> latLng(from!!.first, from.second)
-            isMarkedId(s.placeId) && s.lat != null && s.lon != null -> latLng(s.lat, s.lon) // Mark My Location: no place ID
+        // Purpose/Contract: Google Routes accepts coordinates, never Apple's identifier namespace.
+        // Invocation: Walk/Cycle/Transit preview worker; ID-only Apple Recents resolve off-main.
+        // Verification: existing waypoint contract and Apple lookup schema; no route API/UI run.
+        fun wp(s: Stop): JSONObject? = when {
+            s.placeId == null -> from?.let { latLng(it.first, it.second) }
+            AppleSearch.isId(s.placeId) -> {
+                val at = if (AppleSearch.validCoordinate(s.lat, s.lon)) s.lat!! to s.lon!!
+                    else PlaceSearch.resolveNavigationPlace(s.placeId!!)?.let { it.lat to it.lon }
+                at?.let { latLng(it.first, it.second) }
+            }
+            isMarkedId(s.placeId) && s.lat != null && s.lon != null -> latLng(s.lat, s.lon)
             else -> JSONObject().put("placeId", s.placeId)
         }
+        val waypoints = stops.map { wp(it) ?: run { DiagLog.post("dir unresolved waypoint"); return null } }
         val body = JSONObject()
-            .put("origin", wp(stops.first()))
-            .put("destination", wp(stops.last()))
+            .put("origin", waypoints.first())
+            .put("destination", waypoints.last())
             .put("travelMode", api).put("languageCode", "en-US").put("units", DistanceUnits.apiUnits())
-        if (stops.size > 2) body.put("intermediates", JSONArray(stops.subList(1, stops.size - 1).map(::wp)))
+        if (stops.size > 2) body.put("intermediates", JSONArray(waypoints.subList(1, waypoints.size - 1)))
         if (api == "DRIVE") body.put("routingPreference", "TRAFFIC_AWARE")
         if (api != "TRANSIT") body.put("computeAlternativeRoutes", true)
         // routeModifiers apply only to DRIVE/TWO_WHEELER; departureTime may be in the past only for TRANSIT (Routes API ref,
@@ -970,10 +993,16 @@ internal fun AddStopSheet(modifier: Modifier) {
             Image(painterResource(R.drawable.sf_microphone_fill), null, Modifier.height(18.dp), colorFilter = ColorFilter.tint(dirGray))
         }
         Spacer(Modifier.height(14.dp))
-        val rows: List<Triple<PlaceSuggestion, Int, String?>> = if (text.isBlank())
+        // Purpose/Visual: grey Add Stop search status below its capsule; existing list stays tappable.
+        // Contract: suggestion-generation state only; no route status mutation. Verification: source only.
+        Directions.stopSearchStatus?.let { message ->
+            BasicText(message, Modifier.padding(bottom = 8.dp),
+                style = TextStyle(fontFamily = MapsTypography.family, fontSize = 15.sp, color = dirGray))
+        }
+        val rows: List<Triple<PlaceSuggestion, Int, String?>> = if (text.isBlank() && Directions.stopSuggestions.isEmpty())
             RecentSearches.items.mapNotNull { e -> e.placeId?.let { Triple(PlaceSuggestion(it, e.label, null, e.label), R.drawable.sf_magnifyingglass, null) } }
         else Directions.stopSuggestions.map { Triple(it, R.drawable.sf_location_fill, it.secondary) }
-        if (text.isBlank() && rows.isNotEmpty()) {
+        if (text.isBlank() && Directions.stopSuggestions.isEmpty() && rows.isNotEmpty()) {
             BasicText("Recents", Modifier.padding(start = 4.dp, bottom = 8.dp), style = TextStyle(fontFamily = MapsTypography.family, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = dirGray))
         }
         if (rows.isNotEmpty()) Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(dirGroup).verticalScroll(rememberScrollState())) {

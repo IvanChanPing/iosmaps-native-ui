@@ -45,29 +45,16 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /**
- * PlaceSearch — search results for the search field, backed by Google Places API (New) until the
- * iOS (Apple) data path works (user 2026-11-29: "use Google Maps SDK until we get iOS working").
- *
- * Flow (basic only):
- * - typing → MainScreen debounces 300 ms → [autocomplete] → suggestion rows (place name + address);
- * - keyboard Search key, a Recents row or a Find Nearby row → [search] (Text Search, up to 20) →
- *   result rows, plus red pins on the Google map and the camera fitted to them (MainActivity);
- * - tapping a suggestion → [pickSuggestion] → Place Details → selected place; tapping a result or a pin
- *   → [select] → camera zooms to it, its row is highlighted, the card drops to medium;
- * - X / Back (MainScreen.collapse) → [clear] → rows and pins removed.
- *
- * Contracts read 2026-11-29 (curl with the app's key from this box):
- * - POST places:autocomplete {input, locationBias.circle} → {suggestions:[{placePrediction:{placeId,
- *   text.text, structuredFormat.mainText.text, structuredFormat.secondaryText.text}}]} — no bias gave a
- *   Chicago result, so the map centre is always sent when known;
- * - POST places:searchText {textQuery, pageSize, locationBias} + X-Goog-FieldMask → {places:[{id,
- *   displayName.text, formattedAddress, location.latitude/longitude, primaryTypeDisplayName.text}]};
- *   no match → `{}` (no `places` key);
- * - GET places/{id} with the same field mask → one place object of the same shape.
- * Any field may be absent; non-200 replies are logged with the first 300 bytes and shown as a status.
- * Key: read at runtime from the manifest meta-data com.google.android.geo.API_KEY (same key the map uses).
- * Diagnostics: DiagLog (imelog/iosmaps-map) logs every request, HTTP code and result count.
- * Status: source + syntax check only; not compiled, not run on a device.
+ * Purpose: Apple place search for the existing search sheet, map pins and place cards.
+ * Invocation: typing, Search, Recents, Find Nearby, Search here and suggestion selection.
+ * Contract: dispatcher.arpc type 60; worker-only HTTP, main-thread state/callback publication,
+ * generation guards, RecentSearches and existing status strings. Normal queries use a small
+ * map-centre viewport; Search here uses and filters to the visible rectangle.
+ * Apple IDs are apple:<unsigned decimal muid>; address IDs retain coordinate/name/address.
+ * Legacy Google IDs/details/photos and the Routes API key remain compatible.
+ * Diagnostics: existing auto-uploaded DiagLog, with HTTP, ARPC and protobuf status/counts.
+ * Visual: existing result/suggestion rows, bold matches, red pins and selected card.
+ * Verification: geo.proto and saved live replies reviewed; no Android compile or UI execution.
  */
 /** Mark My Location (resting-sheet footer, iOS sim 2026-12-05): a spot with no Google place ID. Its id is
  * "marked:<lat>,<lon>"; Directions / ETA / navigation route to its coordinates and the place card skips the Google +
@@ -76,19 +63,12 @@ internal fun isMarkedId(id: String?): Boolean = id?.startsWith("marked:") == tru
 
 data class PlaceResult(val id: String, val name: String, val address: String?, val type: String?, val lat: Double, val lon: Double)
 
-/** mainMatches = character ranges of [main] that match what was typed (Places autocomplete "matches"; iOS shows them bold). */
-data class PlaceSuggestion(val placeId: String?, val main: String, val secondary: String?, val full: String, val mainMatches: List<IntRange> = emptyList())
+/** Purpose/Contract: preserve labels and bold character ranges; an Apple address carries its exact
+ * result, a business carries apple:<muid>, and a query carries its completion in full.
+ * Invocation: search rows and Add Stop. Verification: saved Apple variants and source callers. */
+data class PlaceSuggestion(val placeId: String?, val main: String, val secondary: String?, val full: String, val mainMatches: List<IntRange> = emptyList(),
+    val resolvedPlace: PlaceResult? = null)
 
-/** Places API (New) autocomplete "matches": [{startOffset?, endOffset}], startOffset omitted when 0 (curl contract read
- * 2026-12-05: "cof" -> mainText "Coffee Near Me", matches [{"endOffset":3}]). Clamped to the text; bad entries skipped. */
-internal fun parseMatches(fmt: JSONObject?, textLen: Int): List<IntRange> {
-    val arr = fmt?.optJSONArray("matches") ?: return emptyList()
-    return (0 until arr.length()).mapNotNull { i ->
-        val m = arr.optJSONObject(i) ?: return@mapNotNull null
-        val s = m.optInt("startOffset", 0).coerceIn(0, textLen); val e = m.optInt("endOffset", 0).coerceIn(0, textLen)
-        if (e > s) s until e else null
-    }
-}
 
 object PlaceSearch {
     private const val BASE = "https://places.googleapis.com/v1"
@@ -294,19 +274,32 @@ object PlaceSearch {
         onPlaceDeselected(id)
     }
 
-    /** Blocking (worker thread): phone, website, open-now, rating, photo names for one place. */
-    fun fetchDetails(id: String): JSONObject? = get("places/$id", DETAIL_FIELDS)
+    /** Purpose/Invocation: existing card worker requests details. Contract: Apple IDs return exact
+     * cached/lookup basics through the existing JSON adapter; legacy IDs retain rich Google details.
+     * Apple omits open/rating/photo fields. Verification: current consumers and wire schema. */
+    fun fetchDetails(id: String): JSONObject? =
+        if (AppleSearch.isId(id)) AppleSearch.resolve(id)?.json() else get("places/$id", DETAIL_FIELDS)
 
-    /** Native GO needs exact coordinates for an ID-only final stop. Worker-only; reuses the same
-     * transport, field mask and parser as openPlaceId, without changing search/card state.
-     * Invocation: MainActivity's generation-guarded destination resolution. */
-    internal fun resolveNavigationPlace(id: String): PlaceResult? = parsePlace(get("places/$id", FIELDS))
+    /** Purpose: resolve an ID without changing search/card state. Invocation: native GO, Add Stop
+     * and route workers. Contract: Apple MUID lookup or self-contained address/marked coordinates;
+     * legacy Google IDs retain their parser. Verification: schema and all routing callers. */
+    internal fun resolveNavigationPlace(id: String): PlaceResult? {
+        if (AppleSearch.isId(id)) return AppleSearch.resolve(id)?.place
+        if (isMarkedId(id)) {
+            val xy = id.removePrefix("marked:").split(',')
+            val lat = xy.getOrNull(0)?.toDoubleOrNull()
+            val lon = xy.getOrNull(1)?.toDoubleOrNull()
+            return if (xy.size == 2 && AppleSearch.validCoordinate(lat, lon))
+                PlaceResult(id, "Marked Location", markedCoordinates(lat!!, lon!!), null, lat, lon) else null
+        }
+        return parsePlace(get("places/$id", FIELDS))
+    }
 
-    /** Blocking (worker thread): Google data for the place-card sections when the iOS lookup finds no match
-     *  (user 2026-12-03 "fall back to Google"). Separate mask so the normal details call stays cheap.
-     *  Contract read from a live Places API (New) sample 2026-12-03: editorialSummary.text, regularOpeningHours.
-     *  weekdayDescriptions ("Monday: 8:00 AM – 12:00 AM"), formattedAddress, reviews[].text.text; any may be absent. */
-    fun fetchFallback(id: String): JSONObject? = get("places/$id", FALLBACK_FIELDS)
+    /** Purpose/Invocation: legacy rich-card fallback worker. Contract: Apple IDs return Apple basics,
+     * never Google's endpoint; legacy IDs retain the original independent Google field mask.
+     * Verification: PlaceCardData caller/schema; Apple rich components remain a separate follow-up. */
+    fun fetchFallback(id: String): JSONObject? =
+        if (AppleSearch.isId(id)) AppleSearch.resolve(id)?.json() else get("places/$id", FALLBACK_FIELDS)
 
     /** Blocking (worker thread): one photo as JPEG bytes (media endpoint redirects once to the image). */
     fun photoBytes(name: String): ByteArray? {
@@ -334,38 +327,33 @@ object PlaceSearch {
         DiagLog.post("places init keyPresent=${apiKey.isNotEmpty()}")
     }
 
+    /** Purpose/Invocation: debounced typing requests Apple's typed suggestions.
+     * Contract: snapshot map bias on main, HTTP off-main, latest generation publishes.
+     * Visual: same labels/bold ranges; transport failure uses Search failed. Verification: saved replies/source. */
     fun autocomplete(query: String) {
         val q = query.trim()
         if (q == lastSearchQuery) return
         val gen = ++generation
-        if (q.isEmpty()) { suggestions.clear(); return }
-        val body = JSONObject().put("input", q).also { bias()?.let { b -> it.put("locationBias", b) } }
+        if (q.isEmpty()) { suggestions.clear(); status = null; return }
+        val region = AppleSearch.region(biasProvider())
         Thread {
-            val json = post("places:autocomplete", body, null)
-            val list = mutableListOf<PlaceSuggestion>()
-            val arr = json?.optJSONArray("suggestions") ?: JSONArray()
-            for (i in 0 until arr.length()) {
-                val s = arr.optJSONObject(i) ?: continue
-                val p = s.optJSONObject("placePrediction")
-                if (p != null) {
-                    val sf = p.optJSONObject("structuredFormat")
-                    val full = p.optJSONObject("text")?.optString("text").orEmpty()
-                    val mainText = sf?.optJSONObject("mainText")?.optString("text")?.takeIf { it.isNotEmpty() } ?: full
-                    val mainFmt = sf?.optJSONObject("mainText") ?: p.optJSONObject("text")
-                    list += PlaceSuggestion(p.optString("placeId").takeIf { it.isNotEmpty() }, mainText,
-                        sf?.optJSONObject("secondaryText")?.optString("text")?.takeIf { it.isNotEmpty() }, full, parseMatches(mainFmt, mainText.length))
-                } else s.optJSONObject("queryPrediction")?.optJSONObject("text")?.let { t -> t.optString("text").takeIf { it.isNotEmpty() }?.let {
-                    list += PlaceSuggestion(null, it, null, it, parseMatches(t, it.length))
-                } }
+            val list = AppleSearch.autocomplete(q, region)
+            DiagLog.post("places autocomplete n=" + (list?.size ?: 0) + " ok=" + (list != null) + " source=apple")
+            main.post {
+                if (gen != generation) return@post
+                suggestions.clear(); suggestions.addAll(list.orEmpty())
+                status = if (list == null) "Search failed" else null
             }
-            DiagLog.post("places autocomplete n=${list.size} ok=${json != null}")
-            main.post { if (gen == generation) { suggestions.clear(); suggestions.addAll(list) } }
         }.start()
     }
 
     /** MapChrome "Search here": re-run the last search biased to where the map is now. */
     fun searchHere() { lastSearchQuery?.let { search(it, here = true) } }
 
+    /** Purpose/Invocation: explicit query and Search here share Apple's SEARCH request.
+     * Contract: snapshot/validate map providers on main; filter Search here centres locally.
+     * Existing Recents, camera/detent callbacks, generations and status labels remain authoritative.
+     * Visual: result rows/red pins, no camera flight for Search here. Verification: schema/source. */
     fun search(query: String, here: Boolean = false) {
         if (!here) appCtx?.let { RecentSearches.add(it, query) }
         val q = query.trim(); val gen = ++generation
@@ -373,24 +361,16 @@ object PlaceSearch {
         lastSearchQuery = q
         MapChromeState.showSearchHere = false
         status = "Searching…"; selectedId = null; openedDirect = false
-        // here = "Search this area": restrict to the visible map rectangle (Places API (New) searchText locationRestriction.rectangle,
-        // curl-checked 2026-12-05: all 5 results inside the box); a normal search keeps the 5 km bias around the map centre.
-        val area = if (here) areaProvider() else null
-        val body = JSONObject().put("textQuery", q).put("pageSize", 20).also { b ->
-            if (area != null) b.put("locationRestriction", JSONObject().put("rectangle", JSONObject()
-                .put("low", JSONObject().put("latitude", area[0]).put("longitude", area[1]))
-                .put("high", JSONObject().put("latitude", area[2]).put("longitude", area[3]))))
-            else bias()?.let { b.put("locationBias", it) }
-        }
+        val area = if (here) areaProvider()?.copyOf()?.takeIf(AppleSearch::validRegion) else null
+        val region = area ?: AppleSearch.region(biasProvider())
         Thread {
-            // searchText field masks need the "places." prefix (2026-11-29: bare mask → 400 "Cannot find matching fields for path 'id'").
-            val json = post("places:searchText", body, FIELDS.split(',').joinToString(",") { "places.$it" })
-            val list = json?.optJSONArray("places")?.let { arr -> (0 until arr.length()).mapNotNull { parsePlace(arr.optJSONObject(it)) } } ?: emptyList()
-            DiagLog.post("places searchText n=${list.size} ok=${json != null} here=$here area=${area != null}")
+            val reply = AppleSearch.search(q, region)
+            val list = reply.orEmpty().map { it.place }.filter { area == null || AppleSearch.contains(area, it.lat, it.lon) }
+            DiagLog.post("places searchText n=" + list.size + " ok=" + (reply != null) + " here=" + here + " area=" + (area != null) + " source=apple")
             main.post {
                 if (gen != generation) return@post
                 suggestions.clear(); results.clear(); results.addAll(list)
-                status = when { json == null -> "Search failed"; list.isEmpty() && here -> ChromeStrings.searchHereEmpty; list.isEmpty() -> "No Results"; else -> null }
+                status = when { reply == null -> "Search failed"; list.isEmpty() && here -> ChromeStrings.searchHereEmpty; list.isEmpty() -> "No Results"; else -> null }
                 onResultsShown(list, !here)
                 if (list.isNotEmpty() && !here) onResultsListed()
             }
@@ -399,13 +379,16 @@ object PlaceSearch {
 
     fun pickSuggestion(s: PlaceSuggestion) {
         DiagLog.post("places pick suggestion hasId=${s.placeId != null}")
+        s.resolvedPlace?.let { openPlace(it); return }
         val id = s.placeId ?: return search(s.full)
         openPlaceId(id)
     }
 
     /**
-     * Open a place card from a place ID — engine-neutral entry point. Today the Google map's POI tap calls it
-     * (MainActivity); a future in-house map engine only has to hand over the tapped place's ID (user 2026-11-29).
+     * Purpose/Invocation: open an exact saved ID from Recents, collections or a provider-backed POI.
+     * Contract: Apple MUID lookup or synthetic-address decoding; marked/legacy Google paths remain.
+     * Only the current generation publishes. Visual: existing card/pin.
+     * Verification: source/schema; the current native map exposes no label POI ID.
      */
     fun openPlaceId(id: String) {
         DiagLog.post("places open id")
@@ -425,7 +408,7 @@ object PlaceSearch {
         val gen = ++generation
         status = "Searching…"
         Thread {
-            val place = parsePlace(get("places/$id", FIELDS))
+            val place = resolveNavigationPlace(id)
             main.post {
                 if (gen != generation) return@post
                 suggestions.clear(); results.clear()
@@ -457,10 +440,6 @@ object PlaceSearch {
         onCleared()
     }
 
-    private fun bias(): JSONObject? = biasProvider()?.let { (lat, lon) ->
-        JSONObject().put("circle", JSONObject().put("center", JSONObject().put("latitude", lat).put("longitude", lon)).put("radius", 5000.0))
-    }
-
     private fun parsePlace(o: JSONObject?): PlaceResult? {
         o ?: return null
         val loc = o.optJSONObject("location") ?: return null
@@ -474,10 +453,30 @@ object PlaceSearch {
         )
     }
 
-    /** Blocking (worker thread): places:searchNearby for Suggested Places (SuggestedPlaces.kt; contract curl-read 2026-12-05). */
-    internal fun searchNearby(body: JSONObject, fieldMask: String): JSONObject? = post("places:searchNearby", body, fieldMask)
+    /** Purpose: preserve SuggestedPlacesStore's JSON boundary using Apple text search.
+     * Invocation: its worker. Contract: circle -> viewport and local radius filter; Apple relevance
+     * order, basics only. fieldMask is legacy adapter input. Verification: caller JSON and schema. */
+    @Suppress("UNUSED_PARAMETER")
+    internal fun searchNearby(body: JSONObject, fieldMask: String): JSONObject? {
+        val circle = body.optJSONObject("locationRestriction")?.optJSONObject("circle") ?: return null
+        val center = circle.optJSONObject("center") ?: return null
+        val lat = center.optDouble("latitude", Double.NaN)
+        val lon = center.optDouble("longitude", Double.NaN)
+        val radius = circle.optDouble("radius", 2000.0).takeIf { it.isFinite() && it > 0 } ?: return null
+        if (!AppleSearch.validCoordinate(lat, lon)) return null
+        val types = body.optJSONArray("includedTypes")
+        val query = (0 until (types?.length() ?: 0)).mapNotNull { types?.optString(it)?.takeIf(String::isNotBlank) }
+            .joinToString(" ") { it.replace('_', ' ') }.ifBlank { "restaurants cafes bakeries" }
+        val records = AppleSearch.search(query, AppleSearch.region(lat to lon, radius), 20) ?: return null
+        val filtered = records.filter { record ->
+            val meters = FloatArray(1)
+            android.location.Location.distanceBetween(lat, lon, record.place.lat, record.place.lon, meters)
+            meters[0] <= radius
+        }.take(body.optInt("maxResultCount", 6).coerceIn(1, 20))
+        DiagLog.post("apple nearby n=" + filtered.size)
+        return JSONObject().put("places", JSONArray(filtered.map { it.json() }))
+    }
 
-    private fun post(path: String, body: JSONObject, fieldMask: String?): JSONObject? = request("POST", path, body, fieldMask)
     private fun get(path: String, fieldMask: String): JSONObject? = request("GET", path, null, fieldMask)
 
     /** Blocking HTTP; called on worker threads only. Returns null on any failure (logged). */
@@ -632,3 +631,263 @@ private val GlyphFood = listOf("restaurant", "food", "bar", "bakery", "pizza", "
 /** iOS badge PNGs are 2 px per iOS point; a plain iOS POI badge circle is 19 pt across (style visual_points). */
 internal const val IOS_POI_PX_PER_PT = 2f
 internal const val IOS_POI_CIRCLE_PT = 19f
+
+/**
+ * Purpose: minimal keyless Apple dispatcher place client inside this existing file.
+ * Invocation: PlaceSearch, Add Stop and Apple place-card workers; never reads Compose/map state.
+ * Contract: geo.proto PDPlaceRequest/Response, function 60, default TLS, unknown-field skipping,
+ * unsigned MUIDs, bounded response/cache, closed streams, null on logged request/decode failure.
+ * No generated messages/dependency or box proxy. Address IDs retain data for ID-only Recents.
+ * Verification: saved live search/autocomplete/lookup JSON and schema; Android compile/UI not executed.
+ */
+internal object AppleSearch {
+    private const val ENDPOINT = "https://gsp-ssl.ls.apple.com/dispatcher.arpc"
+    private const val USER_AGENT = "geod/1 CFNetwork/3826.400.120 Darwin/25.1.0"
+    private const val MAX_REPLY_BYTES = 4 * 1024 * 1024
+    private const val CACHE_LIMIT = 128
+    private const val BIAS_METERS = 5000.0
+    private val cache = LinkedHashMap<String, Record>()
+
+    data class Record(val place: PlaceResult, val phone: String? = null, val website: String? = null) {
+        /** Adapter for existing detail/nearby JSON consumers; omitted fields stay absent. */
+        fun json(): JSONObject = JSONObject().put("id", place.id)
+            .put("displayName", JSONObject().put("text", place.name))
+            .put("formattedAddress", place.address)
+            .put("primaryTypeDisplayName", place.type?.let { JSONObject().put("text", it) })
+            .put("location", JSONObject().put("latitude", place.lat).put("longitude", place.lon))
+            .put("nationalPhoneNumber", phone).put("websiteUri", website)
+    }
+
+    fun isId(id: String?): Boolean = id?.let { it.startsWith("apple:") || it.startsWith("apple-address:") } == true
+    fun validCoordinate(lat: Double?, lon: Double?): Boolean =
+        lat != null && lon != null && lat.isFinite() && lon.isFinite() && lat in -90.0..90.0 && lon in -180.0..180.0
+    fun validRegion(r: DoubleArray): Boolean = r.size == 4 && r.all { it.isFinite() } &&
+        r[0] in -90.0..90.0 && r[2] in -90.0..90.0 && r[0] <= r[2] && r[1] in -180.0..180.0 && r[3] in -180.0..180.0
+    fun contains(r: DoubleArray, lat: Double, lon: Double): Boolean =
+        lat in r[0]..r[2] && (if (r[1] <= r[3]) lon in r[1]..r[3] else lon >= r[1] || lon <= r[3])
+
+    /** Small viewport retaining the former 5 km bias; longitude wraps at the date line. */
+    fun region(at: Pair<Double, Double>?, meters: Double = BIAS_METERS): DoubleArray? {
+        at ?: return null
+        if (!validCoordinate(at.first, at.second) || !meters.isFinite() || meters <= 0) return null
+        val dy = meters / 111320.0
+        val dx = (dy / kotlin.math.cos(Math.toRadians(at.first)).coerceAtLeast(0.001)).coerceAtMost(180.0)
+        fun wrap(lon: Double) = ((lon + 540.0) % 360.0) - 180.0
+        return doubleArrayOf((at.first - dy).coerceAtLeast(-90.0), if (dx == 180.0) -180.0 else wrap(at.second - dx),
+            (at.first + dy).coerceAtMost(90.0), if (dx == 180.0) 180.0 else wrap(at.second + dx))
+    }
+
+    private fun remember(record: Record): Record = synchronized(cache) {
+        cache[record.place.id] = record
+        while (cache.size > CACHE_LIMIT) cache.remove(cache.keys.first())
+        record
+    }
+
+    /** Stable reversible ID: URI escaping prevents separator collisions.
+     * opaqueGeoId is never passed to PLACE_LOOKUP: it is not a business MUID. */
+    private fun address(lat: Double, lon: Double, name: String, address: String?): Record {
+        val id = "apple-address:" + lat + "," + lon + "|" + android.net.Uri.encode(name) + "|" + android.net.Uri.encode(address.orEmpty())
+        return remember(Record(PlaceResult(id, name, address, null, lat, lon)))
+    }
+    private fun restoreAddress(id: String): Record? {
+        if (!id.startsWith("apple-address:")) return null
+        val parts = id.removePrefix("apple-address:").split('|', limit = 3)
+        val xy = parts.firstOrNull()?.split(',').orEmpty()
+        val lat = xy.getOrNull(0)?.toDoubleOrNull()
+        val lon = xy.getOrNull(1)?.toDoubleOrNull()
+        if (parts.size != 3 || xy.size != 2 || !validCoordinate(lat, lon)) return null
+        val name = android.net.Uri.decode(parts[1]).takeIf(String::isNotBlank) ?: return null
+        return Record(PlaceResult(id, name, android.net.Uri.decode(parts[2]).takeIf(String::isNotBlank), null, lat!!, lon!!))
+    }
+
+    /** Blocking lookup. The synchronized bounded cache holds decoded Apple records only. */
+    fun resolve(id: String): Record? {
+        synchronized(cache) { cache[id] }?.let { return it }
+        restoreAddress(id)?.let { return remember(it) }
+        if (!id.startsWith("apple:")) return null
+        val bits = id.removePrefix("apple:").toULongOrNull()?.takeIf { it != 0uL }?.toLong() ?: return null
+        val response = request(5, 5, encode { it.writeUInt64(2, bits) }) ?: return null
+        return records(response).firstOrNull { it.place.id == id }
+    }
+
+    fun search(query: String, region: DoubleArray?, maxResults: Int = 20): List<Record>? {
+        val limit = maxResults.coerceIn(1, 20)
+        val parameters = encode {
+            it.writeUInt32(2, limit); it.writeString(3, query)
+            region?.takeIf(::validRegion)?.let { r -> it.writeByteArray(4, viewport(r)) }
+        }
+        return request(1, 1, parameters)?.let { records(it).take(limit) }
+    }
+
+    fun autocomplete(query: String, region: DoubleArray?, maxResults: Int = 8): List<PlaceSuggestion>? {
+        val limit = maxResults.coerceIn(1, 20)
+        val all = encode {
+            it.writeString(1, query)
+            region?.takeIf(::validRegion)?.let { r -> it.writeByteArray(2, viewport(r)) }
+            it.writeInt32(3, limit)
+        }
+        val parameters = encode { it.writeEnum(1, 1); it.writeByteArray(3, all) }
+        val response = request(10, 10, parameters) ?: return null
+        val list = response.children(3).flatMap { it.children(10) }.flatMap { it.children(1) }
+            .flatMap { it.children(3) }.mapNotNull { entry ->
+                val highlight = entry.children(1).firstOrNull()
+                val name = highlight?.text(1) ?: return@mapNotNull null
+                val extra = entry.children(2).firstOrNull()?.text(1)
+                val matches = highlight.children(2).mapNotNull { span ->
+                    val start = (span.uint(1) ?: 0L).coerceIn(0L, name.length.toLong()).toInt()
+                    val length = (span.uint(2) ?: 0L).coerceIn(0L, name.length.toLong()).toInt()
+                    val end = (start + length).coerceAtMost(name.length)
+                    if (end > start) start until end else null
+                }
+                when (entry.uint(3)?.toInt() ?: 0) {
+                    0 -> entry.children(4).firstOrNull()?.text(1)?.let {
+                        PlaceSuggestion(null, name, extra, it, matches)
+                    }
+                    1 -> entry.children(5).firstOrNull()?.uint(2)?.takeIf { it != 0L }?.let {
+                        PlaceSuggestion("apple:" + java.lang.Long.toUnsignedString(it), name, extra, name, matches)
+                    }
+                    2 -> {
+                        val point = entry.children(6).firstOrNull()?.children(1)?.firstOrNull()
+                        val lat = point?.number(1); val lon = point?.number(2)
+                        if (!validCoordinate(lat, lon)) null else {
+                            val record = address(lat!!, lon!!, name, extra)
+                            PlaceSuggestion(record.place.id, name, extra, name, matches, record.place)
+                        }
+                    }
+                    else -> null
+                }
+            }.distinctBy { it.placeId ?: ("query:" + it.full) }.take(limit)
+        DiagLog.post("apple autocomplete n=" + list.size)
+        return list
+    }
+
+    private fun viewport(r: DoubleArray): ByteArray = encode {
+        it.writeByteArray(1, encode { m ->
+            m.writeDouble(5, r[0]); m.writeDouble(6, r[1]); m.writeDouble(7, r[2]); m.writeDouble(8, r[3])
+        })
+    }
+    private fun encode(block: (com.google.protobuf.CodedOutputStream) -> Unit): ByteArray {
+        val bytes = java.io.ByteArrayOutputStream()
+        val coded = com.google.protobuf.CodedOutputStream.newInstance(bytes)
+        block(coded); coded.flush()
+        return bytes.toByteArray()
+    }
+
+    /** Exact probe envelope; log HTTP, envelope and protobuf status separately.
+     * Status 20 means no results; incomplete status 2 retains valid records.
+     * Errors return null after the actual HTTP/decode attempt finishes. */
+    private fun request(type: Int, parameterField: Int, parameters: ByteArray): Node? = try {
+        val body = encode { coded ->
+            coded.writeString(3, "en-US")
+            for (component in 1..5) coded.writeByteArray(5, encode { it.writeEnum(1, component); it.writeUInt32(3, 1) })
+            coded.writeEnum(7, type)
+            coded.writeByteArray(8, encode { it.writeByteArray(parameterField, parameters) })
+            coded.writeString(9, "US")
+        }
+        val buffer = java.io.ByteArrayOutputStream()
+        java.io.DataOutputStream(buffer).use {
+            it.writeShort(1)
+            for (text in listOf("en-US_US", "com.apple.Maps", "26.1.23B85")) {
+                val value = text.toByteArray(Charsets.UTF_8); it.writeShort(value.size); it.write(value)
+            }
+            it.writeInt(60); it.writeInt(body.size); it.write(body)
+        }
+        val payload = buffer.toByteArray()
+        val connection = URL(ENDPOINT).openConnection() as HttpURLConnection
+        try {
+            connection.requestMethod = "POST"; connection.connectTimeout = 10_000; connection.readTimeout = 30_000
+            connection.doOutput = true
+            connection.setRequestProperty("User-Agent", USER_AGENT)
+            connection.setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
+            connection.setFixedLengthStreamingMode(payload.size)
+            connection.outputStream.use { it.write(payload) }
+            val code = connection.responseCode
+            DiagLog.post("apple request type=" + type + " http=" + code)
+            if (code != 200) null else java.io.DataInputStream(connection.inputStream).use { input ->
+                val version = input.readUnsignedShort(); val arpcType = input.readInt(); val length = input.readInt()
+                DiagLog.post("apple arpc version=" + version + " type=" + arpcType + " bytes=" + length)
+                require(version == 1 && arpcType == 60 && length in 1..MAX_REPLY_BYTES) { "Invalid ARPC envelope" }
+                val bytes = ByteArray(length); input.readFully(bytes)
+                require(input.read() == -1) { "Trailing ARPC bytes" }
+                val node = decode(bytes, responseShape)
+                val status = node.uint(1)?.toInt()
+                DiagLog.post("apple response type=" + type + " status=" + status)
+                require(status == 0 || status == 2 || status == 20) { "Apple place status " + status }
+                require(node.uint(2)?.toInt()?.let { it == type } != false) { "Mismatched place request type" }
+                node
+            }
+        } finally { connection.disconnect() }
+    } catch (e: Exception) {
+        DiagLog.post("apple request type=" + type + " failed " + e.javaClass.simpleName + " " + e.message?.take(160))
+        null
+    }
+
+    /** Decode only the used fields; unknown tags/wrong wire types go through skipField. */
+    private data class Shape(val uints: Set<Int> = emptySet(), val numbers: Set<Int> = emptySet(),
+        val strings: Set<Int> = emptySet(), val messages: Map<Int, Shape> = emptyMap())
+    private class Node {
+        val uints = mutableMapOf<Int, Long>()
+        val numbers = mutableMapOf<Int, Double>()
+        val strings = mutableMapOf<Int, MutableList<String>>()
+        val messages = mutableMapOf<Int, MutableList<Node>>()
+        fun uint(field: Int): Long? = uints[field]
+        fun number(field: Int): Double? = numbers[field]
+        fun text(field: Int): String? = strings[field]?.firstOrNull { it.isNotBlank() }
+        fun children(field: Int): List<Node> = messages[field].orEmpty()
+    }
+    private val coordinateShape = Shape(numbers = setOf(1, 2))
+    private val localizedShape = Shape(strings = setOf(3))
+    private val categoryShape = Shape(uints = setOf(1), messages = mapOf(3 to localizedShape))
+    private val entityShape = Shape(strings = setOf(2, 6, 27), messages = mapOf(10 to localizedShape, 12 to categoryShape))
+    private val placeInfoShape = Shape(messages = mapOf(1 to coordinateShape))
+    private val addressShape = Shape(messages = mapOf(1 to Shape(messages = mapOf(3 to Shape(strings = setOf(11))))))
+    private val valueShape = Shape(messages = mapOf(1 to entityShape, 2 to placeInfoShape, 5 to addressShape))
+    private val componentShape = Shape(uints = setOf(2), messages = mapOf(8 to valueShape))
+    private val placeShape = Shape(uints = setOf(1, 2), messages = mapOf(4 to componentShape))
+    private val spanShape = Shape(uints = setOf(1, 2))
+    private val highlightShape = Shape(strings = setOf(1), messages = mapOf(2 to spanShape))
+    private val entryShape = Shape(uints = setOf(3), messages = mapOf(1 to highlightShape, 2 to highlightShape,
+        4 to Shape(strings = setOf(1)), 5 to Shape(uints = setOf(2)), 6 to Shape(messages = mapOf(1 to coordinateShape))))
+    private val responseShape = Shape(uints = setOf(1, 2), messages = mapOf(4 to placeShape,
+        3 to Shape(messages = mapOf(10 to Shape(messages = mapOf(1 to Shape(messages = mapOf(3 to entryShape))))))))
+
+    private fun decode(bytes: ByteArray, shape: Shape, depth: Int = 0): Node {
+        require(depth <= 16) { "Place response nesting limit" }
+        val input = com.google.protobuf.CodedInputStream.newInstance(bytes)
+        val result = Node()
+        while (!input.isAtEnd) {
+            val tag = input.readTag()
+            if (tag == 0) break
+            val field = tag ushr 3; val wire = tag and 7
+            when {
+                wire == 0 && field in shape.uints -> result.uints[field] = input.readUInt64()
+                wire == 1 && field in shape.numbers -> result.numbers[field] = input.readDouble()
+                wire == 2 && field in shape.strings -> result.strings.getOrPut(field) { mutableListOf() }.add(input.readStringRequireUtf8())
+                wire == 2 && field in shape.messages -> result.messages.getOrPut(field) { mutableListOf() }
+                    .add(decode(input.readByteArray(), shape.messages.getValue(field), depth + 1))
+                else -> require(input.skipField(tag)) { "Unexpected protobuf end group" }
+            }
+        }
+        return result
+    }
+
+    private fun records(response: Node): List<Record> = response.children(4).mapNotNull { place ->
+        if ((place.uint(2) ?: 0L) !in listOf(0L, 2L)) return@mapNotNull null
+        val values = place.children(4).filter { (it.uint(2) ?: 0L) in listOf(0L, 2L) }.flatMap { it.children(8) }
+        val entity = values.flatMap { it.children(1) }.firstOrNull()
+        val coordinate = values.flatMap { it.children(2) }.flatMap { it.children(1) }.firstOrNull()
+        val lat = coordinate?.number(1); val lon = coordinate?.number(2)
+        if (!validCoordinate(lat, lon)) return@mapNotNull null
+        val formattedAddress = values.flatMap { it.children(5) }.flatMap { it.children(1) }.flatMap { it.children(3) }
+            .firstOrNull()?.strings?.get(11)?.filter(String::isNotBlank)?.joinToString(", ")?.takeIf(String::isNotBlank)
+        val name = entity?.children(10)?.firstNotNullOfOrNull { it.text(3) } ?: formattedAddress ?: return@mapNotNull null
+        val category = entity?.children(12)?.sortedByDescending { it.uint(1) ?: 0L }
+            ?.firstNotNullOfOrNull { it.children(3).firstNotNullOfOrNull { text -> text.text(3) } }
+            ?: entity?.text(27)?.substringAfterLast('.')?.replace('_', ' ')
+        val muid = place.uint(1)?.takeIf { it != 0L }
+        val result = if (muid == null) address(lat!!, lon!!, name, formattedAddress).place.copy(type = category)
+            else PlaceResult("apple:" + java.lang.Long.toUnsignedString(muid), name, formattedAddress, category, lat!!, lon!!)
+        remember(Record(result, entity?.text(2), entity?.text(6)))
+    }.distinctBy { it.place.id }
+}
+

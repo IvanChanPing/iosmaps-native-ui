@@ -8,7 +8,8 @@ import com.example.applemaps.map.Review
 /**
  * PlaceCardData — iOS (Apple Maps) data for the place-card sections iosmaps-rea did not have yet, imported
  * from the GitHub iosmaps-apple-web app (user 2026-12-01: "keep Google for what we already had, only new
- * stuff gets iOS"). Header, Directions/Call/Website, Hours/Rating/Distance cells and photos stay on Google.
+ * stuff gets iOS"). Legacy Google IDs retain that path. Apple IDs now use exact dispatcher basics
+ * for name/address/category/phone/website; rich Apple components remain a separate follow-up.
  * Invocation: PlaceDetailsStore.load on a background thread. Contract: ApplePlaceClient.lookupNear matches
  * the SAME place by name + distance; no match or any failure = null = the new sections stay hidden.
  * Diagnostics: DiagLog "place ios …" (auto-uploaded), including at most three bounded lookup-stage summaries.
@@ -17,7 +18,17 @@ import com.example.applemaps.map.Review
  * Verification: shipped lookup succeeds for real Sunrise/Sunset on host; phone no-match cause remains pending.
  */
 internal object PlaceCardData {
-    fun load(p: PlaceResult): Place? = try {
+    /** Purpose: Apple IDs use exact dispatcher basics, with no name-match or Google fallback.
+     * Invocation: existing details-section worker. Contract: missing rich fields stay absent;
+     * existing section builder omits hours/ratings/reviews. Verification: model/section-source review. */
+    fun load(p: PlaceResult): Place? = if (AppleSearch.isId(p.id)) {
+        AppleSearch.resolve(p.id)?.let { record ->
+            DiagLog.post("place ios apple basics phone=" + (record.phone != null) + " web=" + (record.website != null))
+            Place(name = record.place.name, category = record.place.type.orEmpty(), locality = "",
+                address = record.place.address.orEmpty(), lat = record.place.lat, lon = record.place.lon,
+                phone = record.phone, website = record.website)
+        }
+    } else try {
         val hit = ApplePlaceClient.lookupNear(p.name, p.lat, p.lon, diagnostics = { DiagLog.post("place ios lookup $it") })
         if (hit == null) DiagLog.post("place ios none name=\"${p.name}\" at=${"%.5f".format(p.lat)},${"%.5f".format(p.lon)} ${ApplePlaceClient.lastLookup} http=[${ApplePlaceClient.lastHttp}]") else hit.first.let { a ->
             DiagLog.post("place ios match dist=${hit.second.toInt()}m about=${a.description != null} week=${a.weeklyHours.size} " +

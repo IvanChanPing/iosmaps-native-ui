@@ -59,16 +59,16 @@ import java.util.Locale
  * (iOS 26 sim 2026-12-05, iPhone 17 Pro light, 003_A_search_focused_from_resting + its element dump):
  *  - searchTipCard: white rounded card under the chips, blue search glyph on the left, bold "Search The Way You Talk",
  *    grey 'Use natural language for searches like "Find cafes with free Wi-Fi."', grey round X top-right (dismiss is
- *    remembered). Our search sends the text to Google Places text search, which takes plain-language queries too.
+ *    remembered). Search now submits that text to Apple's dispatcher search.
  *  - suggestedPlacesCard: bold "Suggested Places" title, then a white rounded card with 2 rows per page, swiped
  *    sideways (next page peeks at the right edge). Row (370x89 pt): 64 pt rounded photo, name (17 semibold), grey
  *    "Type · distance · $$", grey "Open till 6 PM · ★ 4.5", "…" on the right. Tapping a row (or its "…") opens the
  *    place card. iOS's "…" menu was not captured, so here it opens the place too.
- * Data: Places API (New) places:searchNearby around the user's fix (map centre when there is no fix), restaurants /
- * cafes / bakeries, ranked by POPULARITY, 6 results. Contract read with curl 2026-12-05 (Mission, SF): places[] with
+ * Data: Apple text search for restaurants/cafes/bakeries around the user's fix (or map centre), 6 results,
+ * filtered to the existing 2 km radius in Apple relevance order. The existing JSON adapter keeps places[] with
  * id, displayName.text, primaryTypeDisplayName.text, location, formattedAddress, priceLevel ("PRICE_LEVEL_INEXPENSIVE"),
  * rating, currentOpeningHours.openNow + nextCloseTime / nextOpenTime (UTC ISO), photos[].name; every field can be
- * missing. iOS mixes in its own sources (OpenTable / Yelp ratings, thumbs-up %); ours are Google ratings.
+ * missing. Apple basics omit price/rating/hours/photos; the corresponding labels and photo tiles are hidden.
  * Refresh: at most every 10 min or after moving > 1 km. Logs "suggested places ..." (DiagLog auto-upload).
  * Hooks: LiveTune.suggestedPlaces, searchTip, suggestedCount, suggestedCardCornerDp. Status: unbuilt, uncompiled.
  */
@@ -214,10 +214,14 @@ private fun SuggestedRow(s: SuggestedPlace) {
     val grey = TextStyle(fontFamily = MapsTypography.family, fontSize = 15.sp, color = MapsAppearance.secondary)
     Row(Modifier.fillMaxWidth().height(89.dp).clickable(role = Role.Button, onClick = open).padding(start = 12.dp, end = 12.dp),
         verticalAlignment = Alignment.CenterVertically) {
+        // Purpose/Visual: a photo rectangle exists only when metadata provides a photo.
+        // Contract: Apple basics omit photos; no empty grey tile. Verification: nearby JSON/parser.
+        if (s.photoName != null) {
         Box(Modifier.size(64.dp).clip(RoundedCornerShape(14.dp)).background(ExtrasProvisional.groupColor)) {
             SuggestedPlacesStore.thumbs[s.place.id]?.let { Image(it, s.place.name, Modifier.size(64.dp), contentScale = ContentScale.Crop) }
         }
         Spacer(Modifier.width(12.dp))
+        }
         Column(Modifier.weight(1f)) {
             BasicText(s.place.name, maxLines = 1, overflow = TextOverflow.Ellipsis,
                 style = TextStyle(fontFamily = MapsTypography.family, fontSize = 17.sp, fontWeight = FontWeight.SemiBold, color = MapsAppearance.foreground))

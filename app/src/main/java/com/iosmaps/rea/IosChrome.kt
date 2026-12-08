@@ -558,10 +558,10 @@ object PlaceDetailsStore {
     private var iosGeneration = 0
     var state by mutableStateOf(PlaceLoadState.Loading); private set
     val photos = mutableStateListOf<PlacePhotoSlot>()
-    /** Every photo name Google returned (row shows the first photoCount; PhotoGrid loads the rest on "More"). */
+    /** Legacy Google photo names only; Apple basics omit photos until the rich-component follow-up. */
     var photoNames by mutableStateOf<List<String>>(emptyList()); private set
 
-    /** Purpose: load both existing Google details and the donor's additional Apple sections.
+    /** Purpose: load dispatcher basics for Apple IDs, or legacy Google details plus donor sections.
      * Invocation: both PlaceBody layouts, details Retry and Reload photos.
      * Contract: Google worker/generation guards stay intact; Apple lookup runs off-main,
      * keeps successful/in-flight same-place data during photo reload; loading/failure has visible recovery.
@@ -944,7 +944,7 @@ internal fun androidx.compose.foundation.lazy.LazyListScope.placeBodyItems(place
         PlaceDetailsStore.ios.takeIf { PlaceDetailsStore.forId == place.id }?.transit?.let { t ->
             item(key = "transit") { Box(Modifier.fillMaxWidth().padding(horizontal = LiveTune.platterSideMargin.dp)) { TransitDeparturesSection(t) } }
         }
-        item(key = "photos", contentType = "placePhotos") { PlaceBodyTop(place, userLocation, PlaceTopSection.Photos) }
+        if (!AppleSearch.isId(place.id)) item(key = "photos", contentType = "placePhotos") { PlaceBodyTop(place, userLocation, PlaceTopSection.Photos) }
     }
     val ios = PlaceDetailsStore.ios.takeIf { PlaceDetailsStore.forId == place.id }
     if (ios != null) {
@@ -993,7 +993,8 @@ private fun PlaceBodyTop(place: PlaceResult, userLocation: Pair<Double, Double>?
         return
     }
     // Purpose/Invocation: both existing card layouts request the donor's extra Apple sections here.
-    // Contract: Google actions/photos remain; loading/failure has visible Apple-only recovery.
+    // Contract: Apple IDs get dispatcher basics; legacy Google actions/photos remain.
+    // Apple-only loading/failure recovery and generation ownership stay with PlaceDetailsStore.
     // Visual: white rounded platters on existing glass, below photos; no grey backdrop.
     // Verification: source/PSI only; runtime appearance not exercised.
     LaunchedEffect(place.id) { PlaceDetailsStore.load(place.id, place = place) }
@@ -1037,6 +1038,9 @@ private fun PlaceBodyTop(place: PlaceResult, userLocation: Pair<Double, Double>?
         }
         if (section == null || section == PlaceTopSection.Info) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
+            // Purpose/Visual: Apple basics show Distance, without empty Hours/Google-rating cells.
+            // Contract: dispatcher requests no rich components. Verification: both card layouts/source.
+            if (!AppleSearch.isId(place.id)) {
             InfoCell(ChromeText.hours, when (d?.openNow) { true -> ChromeText.open; false -> ChromeText.closed; null -> "–" },
                 when (d?.openNow) { true -> ChromeGlass.green; false -> ChromeGlass.red; null -> ChromeGlass.gray }, Modifier.weight(1f))
             // iOS ribbon rating cell (sim 12_place_ggbridge_card: title "2 Ratings", value "👍 100%"): Apple's own Overall rating
@@ -1063,11 +1067,14 @@ private fun PlaceBodyTop(place: PlaceResult, userLocation: Pair<Double, Double>?
                     Image(pay, "Apple Pay", Modifier.height(LiveTune.acceptsLogoDp.dp).aspectRatio(ratio), colorFilter = ColorFilter.tint(MapsAppearance.foreground))
                 })
             }
+            }
             InfoCell(ChromeText.distance, remember(place.id, place.lat, place.lon, userLocation) { userLocation?.let { formatDistance(it, place) } ?: "–" }, MapsAppearance.foreground, Modifier.weight(1f), leading = if (LiveTune.distanceRouteGlyph && userLocation != null) ({ RouteGlyph(MapsAppearance.foreground) }) else null)
         }
         Spacer(Modifier.height(16.dp))
         }
-        if (section == null || section == PlaceTopSection.Photos) {
+        // Purpose/Visual: hide the entire Apple photo strip, including loading/empty/Retry UI.
+        // Contract: photos await the rich-component follow-up. Verification: lazy and eager callers.
+        if (!AppleSearch.isId(place.id) && (section == null || section == PlaceTopSection.Photos)) {
         // photoViewer (user 2026-12-04 "make photos click and zoom"): tap a loaded photo -> PhotoViewer.kt
         var viewerStart by remember(place.id) { mutableStateOf<Int?>(null) }
         var gridOpen by remember(place.id) { mutableStateOf(false) }
