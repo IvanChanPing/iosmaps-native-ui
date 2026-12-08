@@ -21,8 +21,8 @@ import java.util.Map;
  * uploads, retirement and draw calls belong to GL. No View/session/rule reads on that thread.
  * Uses GLES20 drawing/shaders; the host already requires GLES3, so GLES30 VAO isolation avoids
  * corrupting native attribute pointers. Restores every touched GL state, even on failure.
- * Visual: pixel-width round strokes and upright bitmap billboards with explicit anchors/offsets;
- * car arrow alone rotates by course minus frame bearing. z=0; no depth testing/occlusion.
+ * Visual: pixel-width strokes, upright billboards and browse ground discs with explicit anchors;
+ * nav course/ground-badge policies are retained. Browse geometry uses z=0 without depth occlusion.
  * Verification: shared projection JVM tests, source invariants and API37 javac. Device/GPU
  * rendering and Canvas-vs-GL edge filtering have not been exercised by those tests.
  */
@@ -32,7 +32,7 @@ final class NavGlLayer {
     /** Purpose: immutable witness for one completed map draw; all overlay projection uses this matrix.
      * Invocation: GL after drawMapFrame/copyCamera, before nav, browse and glass composition.
      * Contract: native flat-pixel camera, physical GL viewport and the same captured Scene; no View reads.
-     * Visual: plane-anchored billboards only. Ground-disc and surface-height policies are deferred.
+     * Visual: plane-anchored billboards and true perspective ground discs; surface-height policy is deferred.
      * Verification: matrix parity and source-order checks; a draw ID is not a presentation acknowledgment. */
     static final class Frame {
         final NativeGpuRenderer.Scene scene;
@@ -177,6 +177,8 @@ final class NavGlLayer {
         final boolean clickable;
         /** groundBadge: lies flat on the map (iOS nav puck), so camera pitch foreshortens it; false = upright billboard. */
         final boolean ground;
+        /** Browse-only true ground quad; independent of the legacy navigation ground-badge policy. */
+        final boolean groundDisc;
         Marker(Bitmap image, double lat, double lng, float ax, float ay, float ox, float oy, double course) {
             this(image, lat, lng, ax, ay, ox, oy, course, false);
         }
@@ -188,20 +190,27 @@ final class NavGlLayer {
         final Bitmap occluded;
         Marker(Bitmap image, double lat, double lng, float ax, float ay, float ox, float oy, double course, boolean ground,
                Bitmap occluded) {
-            this(image, lat, lng, ax, ay, ox, oy, course, ground, occluded, 1f, Float.NaN, 0, false);
+            this(image, lat, lng, ax, ay, ox, oy, course, ground, occluded, 1f, Float.NaN, 0, false, false);
         }
         /** Browse sway is clockwise screen rotation; never subtract camera bearing from it. */
         Marker(Bitmap image, double lat, double lng, float ax, float ay, float opacity, float screenRotation,
                long id, boolean clickable) {
-            this(image, lat, lng, ax, ay, 0, 0, Double.NaN, false, null, opacity, screenRotation, id, clickable);
+            this(image, lat, lng, ax, ay, opacity, screenRotation, id, clickable, false);
+        }
+        /** The facade publishes geometry as a boolean so renderer-core has no dependency on its public enum. */
+        Marker(Bitmap image, double lat, double lng, float ax, float ay, float opacity, float screenRotation,
+               long id, boolean clickable, boolean groundDisc) {
+            this(image, lat, lng, ax, ay, 0, 0, Double.NaN, false, null, opacity, screenRotation, id, clickable, groundDisc);
         }
         private Marker(Bitmap image, double lat, double lng, float ax, float ay, float ox, float oy, double course,
-                       boolean ground, Bitmap occluded, float opacity, float screenRotation, long id, boolean clickable) {
+                       boolean ground, Bitmap occluded, float opacity, float screenRotation, long id, boolean clickable,
+                       boolean groundDisc) {
             if (image.isMutable() || image.isRecycled()) throw new IllegalArgumentException("Immutable live artwork required");
             if (occluded != null && (occluded.isMutable() || occluded.isRecycled())) throw new IllegalArgumentException("Immutable occluded artwork required");
             this.image = image; this.lat = lat; this.lng = lng; anchorX = ax; anchorY = ay;
             offsetX = ox; offsetY = oy; this.course = course; this.ground = ground; this.occluded = occluded;
             this.opacity = opacity; this.screenRotation = screenRotation; this.id = id; this.clickable = clickable;
+            this.groundDisc = groundDisc;
         }
     }
 
@@ -244,6 +253,9 @@ final class NavGlLayer {
     private ByteBuffer scratch = ByteBuffer.allocateDirect(4096).order(ByteOrder.nativeOrder());
     private final float[] xy = new float[2];
     private final float[] quad = new float[20]; // x,y,u,v,disk for four corners
+    private final float[] groundQuad = new float[28]; // clip x,y,z,w,u,v,disk; never pre-divided for GL
+    private final float[] groundScreen = new float[8]; // diagnostics/picking only, strip order TL,TR,BL,BR
+    private String groundDiagnostic; // at most one sampled disc witness, forwarded with its frame summary
 
     /** Purpose: forget names from the destroyed context while retaining published CPU artwork.
      * Invocation: onSurfaceCreated on GL, before first new frame. Contract: never delete old-context
@@ -266,6 +278,8 @@ final class NavGlLayer {
         float[] camera = frame.camera;
         checkError("before overlays");
         long start = System.nanoTime();
+        boolean sampleDiagnostics = start - loggedAt >= 1_000_000_000L;
+        groundDiagnostic = null;
         vertices = lines = markers = 0;
         ArrayList<Hit> hits = new ArrayList<>();
         State saved = new State();
@@ -337,7 +351,9 @@ final class NavGlLayer {
                         stroke(path, line.color, line.width);
                         lines++;
                     } else if (item instanceof Marker) {
-                        drawMarker((Marker) item, s, width, height);
+                        Marker marker = (Marker) item;
+                        if (list == browse && marker.groundDisc) drawGroundDisc(marker, frame, sampleDiagnostics);
+                        else drawMarker(marker, s, width, height);
                     }
                 }
             }
@@ -347,15 +363,16 @@ final class NavGlLayer {
             saved.restore();
         }
         long now = System.nanoTime();
-        // One bounded summary per second; frame/scene/matrix tags identify every batch in the sampled draw.
-        if (now - loggedAt >= 1_000_000_000L) {
+        // One bounded sample per second of drawn frames. Forward both lines in ONE latest-only bridge slot.
+        if (sampleDiagnostics) {
             loggedAt = now;
-            trace(String.format(Locale.US, "markerFrame draw=%d scene=%d surface=%d matrix=%08x viewport=%dx%d"
+            String summary = String.format(Locale.US, "markerFrame draw=%d scene=%d surface=%d matrix=%08x viewport=%dx%d"
                             + " camera=%.9f,%.9f unit=%.6f pitch=%.6f bearing=%.6f mode=%d"
                             + " navGen=%d browseGen=%d groupAlpha=%.3f lines=%d markers=%d hits=%d ms=%.3f",
                     frame.id, s.id, frame.surface, frame.matrixHash, width, height, s.x, s.y, s.unit,
                     s.pitch, s.bearing, s.mode, navigation.generation, browse.generation, browse.alpha,
-                    lines, markers, hits.size(), (now - start) / 1e6));
+                    lines, markers, hits.size(), (now - start) / 1e6);
+            trace(groundDiagnostic == null ? summary : summary + "\n" + groundDiagnostic);
         }
         return new HitFrame(frame, browse, hits);
     }
@@ -550,6 +567,72 @@ final class NavGlLayer {
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4); vertices += 4; markers++;
     }
 
+    /** Purpose/Visual: attach browse artwork to the map plane using four true perspective corners.
+     * Invocation: browse GROUND_DISC only, using this draw's captured Frame, matrix and physical viewport.
+     * Contract: choose the anchor's wrapped world once; bitmap pixels / unit are local Mercator offsets.
+     * East is +X, south is -Y after conversion to native flat pixels. z=0; no screen rotation or cosine squash.
+     * GL receives clip XYZW and ordinary UVs, retaining W for hardware clipping and perspective interpolation.
+     * Projected screen corners serve diagnostics/hits only. A quad crossing the eye/near/far plane is still
+     * submitted to GL, but has no unambiguous four-corner hit polygon; the browse dot is non-clickable.
+     * Reuses texture ownership, geometry arrays, scratch backing storage, alpha, VAO and state restoration.
+     * FloatBuffer views/hit snapshots may allocate; diagnostic formatting uses the existing one-second gate.
+     * Verification: matrix/UV arithmetic and buffer-layout checks; actual GLES rendering is a separate check. */
+    private void drawGroundDisc(Marker m, Frame frame, boolean sampleDiagnostics) {
+        NativeGpuRenderer.Scene s = frame.scene;
+        float[] camera = frame.camera;
+        if (sampleDiagnostics) groundDiagnostic = "markerGroundDisc draw=" + frame.id + " id=" + m.id + " status=invalid-input";
+        if (camera.length != 16 || frame.width <= 0 || frame.height <= 0
+                || !Double.isFinite(s.unit) || !(s.unit > 0) || !Double.isFinite(s.x) || !Double.isFinite(s.y)
+                || !Double.isFinite(m.lat) || !Double.isFinite(m.lng)
+                || !Float.isFinite(m.anchorX) || !Float.isFinite(m.anchorY)) return;
+        double dx = NavProjection.worldX(m.lng) - s.x;
+        dx -= Math.floor((dx + 2048.0) / 4096.0) * 4096.0;
+        double dy = NavProjection.worldY(m.lat) - s.y;
+        boolean hitReady = true;
+        for (int i = 0; i < 4; i++) {
+            float u = i & 1, v = i >> 1;
+            double east = dx + (u - m.anchorX) * m.image.getWidth() / s.unit;
+            double south = dy + (v - m.anchorY) * m.image.getHeight() / s.unit;
+            double x = east * s.unit, y = -south * s.unit;
+            int j = i * 7;
+            for (int k = 0; k < 4; k++) {
+                groundQuad[j + k] = (float) (camera[k] * x + camera[4 + k] * y + camera[12 + k]);
+                if (!Float.isFinite(groundQuad[j + k])) return;
+            }
+            groundQuad[j + 4] = u; groundQuad[j + 5] = v; groundQuad[j + 6] = 0;
+            float cw = groundQuad[j + 3], cz = groundQuad[j + 2];
+            groundScreen[2 * i] = cw == 0 ? Float.NaN : (float) ((groundQuad[j] / (double) cw + 1) * frame.width * 0.5);
+            groundScreen[2 * i + 1] = cw == 0 ? Float.NaN : (float) ((1 - groundQuad[j + 1] / (double) cw) * frame.height * 0.5);
+            hitReady &= cw > 0 && cz >= -cw && cz <= cw
+                    && Float.isFinite(groundScreen[2 * i]) && Float.isFinite(groundScreen[2 * i + 1]);
+        }
+        float opacity = channelAlpha * m.opacity;
+        if (sampleDiagnostics) {
+            groundDiagnostic = String.format(Locale.US,
+                    "markerGroundDisc draw=%d scene=%d surface=%d matrix=%08x id=%d status=%s"
+                            + " cornersPx=[(%.3f,%.3f),(%.3f,%.3f),(%.3f,%.3f),(%.3f,%.3f)]"
+                            + " clipW=[%.6f,%.6f,%.6f,%.6f] alpha=%.3f",
+                    frame.id, s.id, frame.surface, frame.matrixHash, m.id, opacity > 0 ? "clip-submitted" : "alpha-zero",
+                    groundScreen[0], groundScreen[1], groundScreen[2], groundScreen[3],
+                    groundScreen[4], groundScreen[5], groundScreen[6], groundScreen[7],
+                    groundQuad[3], groundQuad[10], groundQuad[17], groundQuad[24], opacity);
+        }
+        if (collectHits != null && m.clickable && m.id != 0 && hitReady) {
+            collectHits.add(new Hit(m.id, true, new float[]{groundScreen[0], groundScreen[1],
+                    groundScreen[2], groundScreen[3], groundScreen[6], groundScreen[7],
+                    groundScreen[4], groundScreen[5]}, 0));
+        }
+        if (!(opacity > 0f)) return;
+        textureFor(m.image);
+        ensureScratch(112); scratch.clear(); scratch.asFloatBuffer().put(groundQuad); scratch.limit(112);
+        GLES20.glBufferData(GLES20.GL_ARRAY_BUFFER, 112, scratch, GLES20.GL_STREAM_DRAW);
+        GLES20.glVertexAttribPointer(0, 4, GLES20.GL_FLOAT, false, 28, 0);
+        GLES20.glVertexAttribPointer(1, 2, GLES20.GL_FLOAT, false, 28, 16);
+        GLES20.glVertexAttribPointer(2, 1, GLES20.GL_FLOAT, false, 28, 24);
+        GLES20.glUniform1f(uOpacity, opacity); GLES20.glUniform1i(uMode, 2);
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4); vertices += 4; markers++;
+    }
+
     /** Purpose: GL texture for retained marker artwork (created once, bound to unit 0). */
     private int textureFor(Bitmap image) {
         Integer texture = textures.get(image);
@@ -633,14 +716,16 @@ final class NavGlLayer {
         }
     }
 
-    private static final String VS = "attribute vec2 aPos; attribute vec2 aAux; attribute float aDisk;"
+    // Modes 0/1 retain pixel-space lines/billboards; mode 2 preserves the ground quad's clip W.
+    private static final String VS = "attribute vec4 aPos; attribute vec2 aAux; attribute float aDisk;"
             + "uniform vec2 uSize; uniform float uRadius; uniform mediump int uMode;"
             + "varying mediump vec2 vAux; varying mediump float vDisk;"
-            + "void main(){ vec2 p=aPos; if(uMode==0) p+=aAux*uRadius;"
-            + "gl_Position=vec4(p.x/uSize.x*2.0-1.0,1.0-p.y/uSize.y*2.0,0.0,1.0); vAux=aAux; vDisk=aDisk; }";
+            + "void main(){ vec2 p=aPos.xy; if(uMode==0) p+=aAux*uRadius;"
+            + "if(uMode==2) gl_Position=aPos; else gl_Position=vec4(p.x/uSize.x*2.0-1.0,1.0-p.y/uSize.y*2.0,0.0,1.0);"
+            + "vAux=aAux; vDisk=aDisk; }";
     private static final String FS = "precision mediump float; uniform mediump int uMode; uniform vec4 uColor;"
             + "uniform sampler2D uTex; uniform float uOpacity; varying mediump vec2 vAux; varying mediump float vDisk;"
-            + "void main(){ if(uMode==1){gl_FragColor=texture2D(uTex,vAux)*uOpacity;return;}"
+            + "void main(){ if(uMode==1 || uMode==2){gl_FragColor=texture2D(uTex,vAux)*uOpacity;return;}"
             + "if(vDisk>0.5 && dot(vAux,vAux)>1.0)discard; gl_FragColor=uColor*uOpacity; }";
 
     private void init() {

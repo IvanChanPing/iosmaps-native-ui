@@ -1267,7 +1267,8 @@ class MainActivity : ComponentActivity() {
             return
         }
         val marker = browseLocationMarker ?: map.addMarker(LatLng(fix.first, fix.second), icon).also {
-            it.setAnchor(0.5f, 0.5f); it.isClickable = false; it.title = "My Location"
+            it.setGeometry(com.iosmaps.renderer.demo.NativeMarkerLayer.Geometry.GROUND_DISC)
+            it.setAnchor(0.5f, 0.5f); it.rotation = 0f; it.isClickable = false; it.title = "My Location"
             browseLocationMarker = it
         }
         marker.setPosition(fix.first, fix.second)

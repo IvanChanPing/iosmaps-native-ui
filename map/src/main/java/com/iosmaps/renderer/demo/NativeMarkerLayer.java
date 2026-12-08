@@ -16,20 +16,25 @@ import java.util.List;
  * Invocation: NativeMapHost owns this nondrawing View facade; app artwork/animation callers are unchanged.
  * Contract: UI thread setters coalesce one immutable browse publication through NativeMapView. Map, navigation,
  * browse pins/lines and blue location bitmap draw in the same GL frame. Published bitmaps are never recycled.
- * Visual: pixel-sized upright billboards, declared anchors, clockwise screen sway, per-marker and group alpha;
+ * Visual: default upright billboards with screen sway, or bitmap-sized ground discs; anchors and alpha retained;
  * lines below markers, then stable zIndex/insertion order within each category. Height remains z=0.
  * Hit testing: the frame's exact quads/segments, stable handle IDs and current UI eligibility; alpha-zero markers
- * remain clickable. Info-window API still stores/logs its flag only. Ground-disc and surface-height are deferred.
+ * remain clickable. Info-window API still stores/logs its flag only. Surface-height attachment is deferred.
  * Verification: literal-patch, syntax and geometry checks; device drawing/taps are separate acceptance work.
  */
 public final class NativeMarkerLayer extends View {
     public interface MarkerClickListener { boolean onMarkerClick(Marker marker); }
+
+    /** Geometry only: BILLBOARD retains screen-space artwork; GROUND_DISC attaches its bitmap to z=0.
+     * The app keeps artwork, physical-pixel size, position, permissions and lifecycle ownership. */
+    public enum Geometry { BILLBOARD, GROUND_DISC }
 
     public static final class Marker {
         private final NativeMarkerLayer layer;
         private final long seq;
         private double lat, lng;
         private Bitmap icon;
+        private Geometry geometry = Geometry.BILLBOARD;
         private float anchorX = 0.5f, anchorY = 1f, alpha = 1f, rotation, zIndex;
         private boolean visible = true, clickable = true, infoWindow, removed;
         private Object tag;
@@ -43,6 +48,12 @@ public final class NativeMarkerLayer extends View {
         public void setPosition(double lat, double lng) { this.lat = lat; this.lng = lng; layer.changed(false); }
         public Bitmap getIcon() { return icon; }
         public void setIcon(Bitmap icon) { this.icon = icon; layer.changed(false); }
+        /** UI-thread geometry publication; ground corners use bitmap pixels / frame unit, with no screen sway.
+         * Verification: literal-patch and projection arithmetic checks; this setter owns no location state. */
+        public Geometry getGeometry() { return geometry; }
+        public void setGeometry(Geometry value) {
+            geometry = java.util.Objects.requireNonNull(value, "geometry"); layer.changed(false);
+        }
         public void setAnchor(float x, float y) { anchorX = x; anchorY = y; layer.changed(false); }
         public float getAnchorX() { return anchorX; }
         public float getAnchorY() { return anchorY; }
@@ -246,7 +257,8 @@ public final class NativeMarkerLayer extends View {
                 Bitmap image = freeze(m.icon, live);
                 if (image == null) continue;
                 items.add(new NavGlLayer.Marker(image, m.lat, longitude(m.lng), m.anchorX, m.anchorY,
-                        Math.round(m.alpha * 255f) / 255f, m.rotation, m.seq + 1, m.clickable));
+                        Math.round(m.alpha * 255f) / 255f, m.rotation, m.seq + 1, m.clickable,
+                        m.geometry == Geometry.GROUND_DISC));
             }
         }
         frozen.clear(); frozen.putAll(live); // bound defensive snapshots to live artwork, not historical frames
