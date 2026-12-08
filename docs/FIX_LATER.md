@@ -26,7 +26,7 @@ Items here are NOT being worked on now. Each says where it comes from; move an i
 10. ~~Blue "my location" dot while browsing~~ — done f801cec (compile-only, phone UNVERIFIED).
 11. **Selected-pin title bubble** — showInfoWindow is stored and logged only; the iOS selected-pin title look has not
     been read from REA yet.
-12. ~~Pins may trail the map while panning~~ — fixed 71cc2de (pins/dot/previews drawn in the map GL frame); USER-CONFIRMED on phone 2026-12-08 "Works". Still open: blue dot as flat ground disc when tilted, pins at bridge/Flyover surface height.
+12. ~~Pins may trail the map while panning~~ — fixed 71cc2de (pins/dot/previews drawn in the map GL frame); USER-CONFIRMED on phone 2026-12-08 "Works". Blue dot flat ground disc done 1f3d7d3, USER-CONFIRMED 2026-12-08. Still open: pins at bridge/Flyover surface height.
 
 ## Cleanup
 13. **Remove Google Maps / Navigation SDK dependencies** (slice 6) once nothing references them.
