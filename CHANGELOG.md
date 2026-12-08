@@ -1,5 +1,7 @@
 # Changelog
 
+- 2026-12-08 UTC — Fixed: picking an address from the search suggestions dropped the pin in the wrong spot (up to a few blocks away). The app now looks up the exact building before showing the pin; this also applies to Add Stop.
+
 - 2026-12-08 UTC — Search now uses Apple's (iOS Maps) place search instead of Google's, so it works without a Google key: typing suggestions (addresses, businesses, "Search Nearby"), full search, Search Here, and Add Stop. Place cards show name, address, category, phone and website; photos, ratings and hours are hidden for now.
 
 - 2026-12-07 UTC — The app now draws its map with the native iOS-tile map instead of Google's. Moving, zooming, fitting results and the camera buttons go through the new map layer. Pins, route lines, map styles and turn-by-turn are switched off for now and come back in the next steps. The old Google-based Flyover layer is gone (the native map has its own Flyover).

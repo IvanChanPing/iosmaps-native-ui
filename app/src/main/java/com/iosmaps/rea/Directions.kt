@@ -297,7 +297,9 @@ object Directions {
                 val p = record.place
                 PlaceSuggestion(p.id, p.name, p.address, p.name, resolvedPlace = p)
             } else null
-            val resolved = if (s.placeId != null) s.resolvedPlace ?: PlaceSearch.resolveNavigationPlace(s.placeId) else null
+            // Address suggestions hold only Apple's approximate autocomplete centre; resolve the exact building first.
+            val exact = if (s.resolvedPlace != null && s.placeId?.startsWith("apple-address:") == true) AppleSearch.exactAddress(s, region) else null
+            val resolved = if (s.placeId != null) exact ?: s.resolvedPlace ?: PlaceSearch.resolveNavigationPlace(s.placeId) else null
             main.post {
                 if (g != suggestGen || !addingStop) return@post
                 if (s.placeId == null) {

@@ -221,3 +221,5 @@
 - Key exists in iosmaps-blur-test / applemaps-nav local.properties; reusing it was blocked by the permission classifier -> waiting on user OK.
 - NEXT: user picks (a) add that key as repo secret + build.yml env + gradle reads env, or (b) Apple forward geocode.
 - 2026-12-08 DECISION (user): "Search should use iOS" -> Apple dispatcher.arpc search/autocomplete/lookup verified live (memory reference_apple_search_autocomplete_dispatcher_2026_12_08). Codex plan running /tmp/inu-codex14 -> apply with /tmp/inu-scripts/apply_fileplan.py, commit, CI build. REA follow-up: photos/ratings/hours/place-card components.
+- 2026-12-08 682497e Apple search built (run 48050883968 green, fixed key 0739cf38) and served; phone UNVERIFIED. NEXT: user tests search; then REA for photos/ratings/hours.
+- 2026-12-08 VERIFIED: Apple autocomplete ADDRESS centre is approximate ("1024 Gates Ave" -73.93195 vs SEARCH -73.92256 = user screenshot pin off). Fix: AppleSearch.exactAddress (SEARCH "main, secondary", first result) used by pickSuggestion + Directions.addStop; fallback rough centre.

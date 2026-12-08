@@ -379,6 +379,18 @@ object PlaceSearch {
 
     fun pickSuggestion(s: PlaceSuggestion) {
         DiagLog.post("places pick suggestion hasId=${s.placeId != null}")
+        // Address suggestions carry only Apple's approximate autocomplete centre (live 2026-12-08: "1024 Gates Ave"
+        // centre -73.93195 vs exact building -73.92256 from SEARCH), so resolve the exact place before opening.
+        if (s.resolvedPlace != null && s.placeId?.startsWith("apple-address:") == true) {
+            val gen = ++generation; val region = AppleSearch.region(biasProvider())
+            status = "Searching…"
+            Thread {
+                val exact = AppleSearch.exactAddress(s, region)
+                DiagLog.post("apple address pick exact=${exact != null}")
+                main.post { if (gen == generation) { status = null; openPlace(exact ?: s.resolvedPlace) } }
+            }.start()
+            return
+        }
         s.resolvedPlace?.let { openPlace(it); return }
         val id = s.placeId ?: return search(s.full)
         openPlaceId(id)
@@ -717,6 +729,13 @@ internal object AppleSearch {
             region?.takeIf(::validRegion)?.let { r -> it.writeByteArray(4, viewport(r)) }
         }
         return request(1, 1, parameters)?.let { records(it).take(limit) }
+    }
+
+    /** Exact place for an ADDRESS autocomplete pick: SEARCH "main, secondary" and take the first result (its
+     * PLACE_INFO centre is the building). Blocking, worker only. Null when the search fails or is empty. */
+    fun exactAddress(s: PlaceSuggestion, region: DoubleArray?): PlaceResult? {
+        val text = listOfNotNull(s.main, s.secondary?.takeIf(String::isNotBlank)).joinToString(", ")
+        return search(text, region, 1)?.firstOrNull()?.place
     }
 
     fun autocomplete(query: String, region: DoubleArray?, maxResults: Int = 8): List<PlaceSuggestion>? {
