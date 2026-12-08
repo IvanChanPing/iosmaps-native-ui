@@ -123,15 +123,22 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         // Invocation: resident Apple-color tile before draw; exact zoom/style identity invalidates.
         // Contract: stable original tie order, primitive indices only; never retain tile/path arrays.
         // Visual: identical draw order and zoom-dependent styles. Verification: host stable-sort check.
+        // Sort once per whole zoom level (Claude 2026-12-08, Codex frame-drop plan B3): appleOrder reads only
+        // max(0,min(23,(int)z)) (IosRoadStyles.appleOrder), so every fractional pinch step re-sorted every tile for
+        // nothing. Key = that same integer bucket; colours/widths still use the exact fractional z. Hook
+        // TESTAPP_ORDER_BUCKET_CACHE (1 on, 0 = old exact-float key). gl3d sortBuilds counts rebuilds.
         void prepareOrder(NativeMapGeometry g, IosRoadStyles styles, float z) {
-            if (orderStyles == styles && Float.floatToIntBits(orderZoom) == Float.floatToIntBits(z) && orderDetailed == g.detailed) return;
+            boolean bucketed = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_ORDER_BUCKET_CACHE", 1d) >= 0.5;
+            float key = bucketed ? Math.max(0, Math.min(23, (int) z)) : z;
+            if (orderStyles == styles && Float.floatToIntBits(orderZoom) == Float.floatToIntBits(key) && orderDetailed == g.detailed) return;
+            SORT_BUILDS.incrementAndGet();
             orderDetailed = g.detailed;   // a tile's 3D copy (same gpuId) brings a different detailed array
             polygons = TileDrawOrder.sorted(g.polygons.length, i -> styles.appleOrder(g.polygons[i].style, g.polygons[i].variant, z));
             roads = TileDrawOrder.sorted(g.roads.length, i -> styles.appleOrder(g.roads[i].style, g.roads[i].variant, z));
             surfaces = TileDrawOrder.sorted(g.surfaces.length, i -> styles.appleOrder(g.surfaces[i].style, g.surfaces[i].variant, z));
             detailed = TileDrawOrder.sorted(g.detailed.length, i -> g.detailed[i].style < 0 ? -1
                     : styles.appleOrder(g.detailed[i].style, g.detailed[i].variant, z));
-            orderStyles = styles; orderZoom = z;
+            orderStyles = styles; orderZoom = key;
         }
     }
     // Upload budget (Claude 2026-12-01 perf): phone trace showed 40-144 ms frames exactly when several new tiles
@@ -202,6 +209,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
                 + " oldGpuBytes=" + gpuBytes + " cpuSceneTiles=" + (scene == null ? 0 : scene.tiles.length));
         abandon(); failed = false; surfaceGeneration++;
         glass.contextLost();
+        FrameDiag.contextLost();
         nav.contextLost();
         try { System.loadLibrary("iosmaps_renderer"); owner = create(); }
         catch (RuntimeException | UnsatisfiedLinkError error) { fail(error); }
@@ -209,7 +217,10 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
     @Override public void onSurfaceChanged(GL10 gl, int w, int h) {
         width = w; height = h; surfaceGeneration++;
         nav.publishHits(null);
-        if (!benchDone && owner != 0 && !failed) {   // DEBUG: once per process, measures this phone's GPU upload speed
+        // Startup GPU speed test OFF by default (Claude 2026-12-08, Codex frame-drop plan C1): 15 uploads of up to 8 MB,
+        // each followed by glFinish, on the GL thread before the first map frame. Hook TESTAPP_GPU_BENCH (0 off, 1 old).
+        if (!benchDone && owner != 0 && !failed
+                && com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_GPU_BENCH", 0d) >= 0.5) {   // DEBUG: once per process, measures this phone's GPU upload speed
             benchDone = true;
             try {
                 for (int size : new int[] {256 << 10, 1 << 20, 2 << 20, 4 << 20, 8 << 20})
@@ -240,10 +251,44 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
      * Verification: draw-order/matrix/channel checks; device composition is separate acceptance work. */
     @Override public void onDrawFrame(GL10 gl) {
         long hintStart = System.nanoTime();
-        try { drawFrameBody(gl); } finally { glHint.report(System.nanoTime() - hintStart); }
+        FrameDiag.frameStart(scene);   // DEBUG frame-drop instruments (FrameDiag 2026-12-08): phase laps, CPU/GPU time, waits
+        try { drawFrameBody(gl); } finally {
+            FrameDiag.gpuEnd(); FrameDiag.frameEnd();
+            long total = System.nanoTime() - hintStart;
+            glHint.report(total);
+            slowFrame(total);
+        }
+    }
+    // Slow-frame record (Claude 2026-12-08, Codex frame-drop plan C1): the gl line only keeps per-second maxima of each
+    // phase, so a 148 ms frame could not be split into its parts. Every callback over TESTAPP_SLOW_FRAME_MS (12) logs
+    // one "slowFrame" line with that frame's own phases (us): map pass total, uploads, fresh/resident tile draws,
+    // direct/stencil paths, trees, labels, GPU-tile retirement, and other = callback - map - retire (nav, glass, hint).
+    // Bounded: at most TESTAPP_SLOW_FRAME_PER_S (8) lines per second, the rest counted in slowFrameDropped.
+    private long mapNanosFrame, labelNanosFrame, retireNanosFrame, evictedFrame;
+    private long slowWindow, slowLogged, slowDropped;
+    private void slowFrame(long total) {
+        com.iosmaps.rea.flyover.FlyoverRules r = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE;
+        if (total < (long) (r.dbl("TESTAPP_SLOW_FRAME_MS", 12d) * 1e6)) return;
+        long now = System.nanoTime();
+        if (now - slowWindow >= 1_000_000_000L) {
+            if (slowDropped > 0) DiagLog.log("slowFrameDropped n=" + slowDropped);
+            slowWindow = now; slowLogged = 0; slowDropped = 0;
+        }
+        if (slowLogged >= (long) r.dbl("TESTAPP_SLOW_FRAME_PER_S", 8d)) { slowDropped++; return; }
+        slowLogged++;
+        DiagLog.log("slowFrame f=" + frame + " totalUs=" + total / 1000 + " mapUs=" + mapNanosFrame / 1000
+                + " uploadUs=" + uploadNanosFrame / 1000 + " pieces=" + uploadPiecesFrame + " uploadKB=" + (uploadedThisFrame >> 10)
+                + " freshUs=" + freshNanosFrame / 1000 + " freshTiles=" + freshTilesFrame + " residentUs=" + residentNanosFrame / 1000
+                + " directUs=" + directNanosFrame / 1000 + " stencilUs=" + stencilNanosFrame / 1000 + " treeUs=" + treeNanosFrame / 1000
+                + " labelUs=" + labelNanosFrame / 1000 + " retireUs=" + retireNanosFrame / 1000 + " evicted=" + evictedFrame
+                + " once=" + onceDrawsFrame + (labelNanosFrame > 0 ? roadLabels.frameSplit() : "")
+                + " otherUs=" + Math.max(0, total - mapNanosFrame - retireNanosFrame) / 1000);
+        String phases = FrameDiag.slowLine(frame);   // same frame's full phase split (FrameDiag), separate line: 600-char cap
+        if (phases != null) DiagLog.log(phases);
     }
     private void drawFrameBody(GL10 gl) {
         PickRequest pick = pendingPick.getAndSet(null);
+        mapNanosFrame = labelNanosFrame = retireNanosFrame = evictedFrame = onceDrawsFrame = 0;
         Scene s = scene;
         NavGlLayer.DrawList navigation = nav.snapshot(), browse = nav.browseSnapshot();
         drawMapFrame(gl, s);
@@ -255,7 +300,9 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             copyCamera(owner, labelCamera); // native cameraPx, after this map pass; never rebuild it in Java
             NavGlLayer.Frame context = new NavGlLayer.Frame(s, ++overlayFrame, surfaceGeneration, width, height, labelCamera);
             NavGlLayer.HitFrame hits = nav.draw(context, navigation, browse);
+            FrameDiag.lap(FrameDiag.NAV);
             glass.draw(width, height, s.density);
+            FrameDiag.lap(FrameDiag.GLASS);
             nav.publishHits(hits);
             if (pick != null) {
                 if (s.id >= pick.sceneId && browse.generation >= pick.browseGeneration) pick.callback.accept(hits);
@@ -300,6 +347,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             setPitch(owner, value == null ? 0f : value.pitch);   // camera pitch for this frame (begin builds the camera)
             setBearing(owner, value == null ? 0f : value.bearing);
             begin(owner, width, height);
+            FrameDiag.lap(FrameDiag.BEGIN); FrameDiag.gpuBegin();   // timer query only here: begin() has just checked/cleared GL errors
             if (value == null) return;
             // Purpose: pure satellite bypasses every vector, label, tree and fade path (iOS mode 3).
             // Invocation: GL frame. Contract: reuse native camera; Activity overlays remain above GL.
@@ -340,7 +388,9 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             if (TileStore.pressureLevel() >= 2 && (complete != null || transitionFrom != null || prevTiles != null || !fades.isEmpty())) {
                 resetSceneHold(); perfPressureResets++;
             }
+            FrameDiag.lap(FrameDiag.REL3D);
             value = holdOrSwitch(value);
+            FrameDiag.lap(FrameDiag.HOLD);
             long now = System.nanoTime(); // sample after holdOrSwitch can commit the shared transition start
             // Flyover photo ground (NativeMapView.flyoverSatelliteGround): the raster replaces the vector ground, so
             // vector tile fades are off (their layer would blend the standard map over the photos).
@@ -349,7 +399,12 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             boolean tileFade = !satGround && sceneFadeEnabled && transitionFrom == null && (value.demand == null || holdReleased
                     || value.mode == NativeMapView.MODE_FLYOVER);
             if (!tileFade) fades.clear();
-            if (transitionFrom != null) drawOutgoingScene(new Scene(value, transitionFrom), styles, z);
+            if (transitionFrom != null) {
+                Scene outgoing = new Scene(value, transitionFrom);
+                if (outgoingUnchanged(value, styles, z)) { for (Tile t : transitionFrom) prepare(t, outgoing); perfOutgoingReuse++; }
+                else drawOutgoingScene(outgoing, styles, z);
+            }
+            FrameDiag.lap(FrameDiag.OUT);
             java.util.ArrayList<Tile> fading = tileFade ? classifyFades(value, now) : NO_TILES;
             if (!fading.isEmpty()) {
                 beginLayer(owner, width, height);
@@ -366,6 +421,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
                 endLayer(owner);
                 begin(owner, width, height);
             }
+            FrameDiag.lap(FrameDiag.FADE);
             java.util.ArrayList<Tile> drawn = new java.util.ArrayList<>(value.tiles.length);
             for (Tile tile : value.tiles) {
                 Fade fade = fading.isEmpty() ? null : fades.get(tile.geometry);
@@ -393,6 +449,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             // Empty-frame trace (Claude 2026-12-08, video 07:38 ~0:03: one frame of street labels on bare cream during a
             // zoom-out). Counts frames whose map pass drew no tile at all, split by whether the scene even had tiles,
             // and whether an outgoing fade picture was under it. gl line: emptyFrames / emptyScene / emptyNoFade.
+            FrameDiag.lap(FrameDiag.TILES);
             if (drawn.isEmpty()) {
                 if (value.tiles.length == 0) perfEmptyScene++; else perfEmptyFrames++;
                 if (transitionFrom == null) perfEmptyNoFade++;
@@ -413,12 +470,17 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
                     android.opengl.GLES30.glEnable(android.opengl.GLES30.GL_BLEND); android.opengl.GLES30.glBlendFunc(android.opengl.GLES30.GL_SRC_ALPHA, android.opengl.GLES30.GL_ONE_MINUS_SRC_ALPHA);
                 }
                 liveAgain = live.glFrame(new LiveFlyover.Cam(value.x, value.y, value.unit, value.pitch, value.bearing, width, height), liveGl);
+                FrameDiag.lap(FrameDiag.FLY);
             } else {
                 if (live != null && live.hasGpuTiles()) live.glReleaseAll(liveGl);
+                FrameDiag.lap(FrameDiag.FLY);
                 if (value.mode == NativeMapView.MODE_3D) {
                     drawDetailedPass(value, drawn);
+                    FrameDiag.lap(FrameDiag.DETAIL);
                     drawBuildingPass(value, withKeptBuildings(value, drawn));
+                    FrameDiag.lap(FrameDiag.BLDG);
                     countPending3d(value);
+                    FrameDiag.lap(FrameDiag.PEND);
                 }
             }
             boolean animating = transitionFrom != null;
@@ -470,6 +532,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             // Purpose: isolate the final label pass from existing geometry/upload timings.
             // Invocation: same GL frame. Contract: balanced platform trace; wall time, not GPU completion;
             // no extra frames or changes to label admission. Verification: source-only, phone untested.
+            FrameDiag.lap(FrameDiag.COMP);
             long labelsStarted = System.nanoTime();
             boolean labelsAgain;
             android.os.Trace.beginSection("map.labels.draw");
@@ -478,18 +541,23 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
                 android.os.Trace.endSection();
                 long labelsSpent = System.nanoTime() - labelsStarted;
                 perfLabelNanos += labelsSpent; perfLabelMax = Math.max(perfLabelMax, labelsSpent);
+                labelNanosFrame = labelsSpent;
+                FrameDiag.lap(FrameDiag.LABEL);
             }
             if (labelsAgain) perfLabelAgain++;
             perf(started, value.tiles.length);
             Runnable again = renderAgain;
             if ((deferredThisFrame > 0 || animating || liveAgain || labelsAgain || buildingRising) && again != null) again.run();
+            long retireStart = System.nanoTime();
             Iterator<Map.Entry<Long, Cached>> entries = cache.entrySet().iterator();
             while ((cache.size() > GPU_TILES || gpuBytes > GPU_BUDGET_BYTES || trimRequested) && entries.hasNext()) {
                 Cached item = entries.next().getValue();
                 if (item.frame == frame) continue;
                 evict(item);
-                entries.remove(); perfEvicted++;
+                entries.remove(); perfEvicted++; evictedFrame++;
             }
+            retireNanosFrame = System.nanoTime() - retireStart;
+            FrameDiag.lap(FrameDiag.RETIRE);
             if (trimRequested) { trimRequested = false; DiagLog.log("memTrim v=1 gpu gpuMB=" + (gpuBytes >> 20) + " gpuTiles=" + cache.size()); }
         } catch (RuntimeException error) { fail(error); }
     }
@@ -715,6 +783,24 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
      * depth stays on the default target for labels; current camera/style are used for both cohorts.
      * Visual: ground, detailed surfaces and raised buildings fade on one clock, with no tile-sized masks.
      * Verification: native layer/depth source contract and Java parsing; GPU/UI presentation untested. */
+    // Outgoing-picture reuse (Claude 2026-12-08, FrameDiag log 6d9ad2d: the fade-out of the previous view, drawOutgoingScene,
+    // re-drew every old tile into the fade layer on every frame of the 300 ms fade, up to 53 ms per frame). While the camera,
+    // screen size, palette and the fade itself are unchanged, the layer already holds exactly that picture (nothing else
+    // draws into it during a scene fade: per-tile fades are off while transitionFrom is set), so it is composited again
+    // without re-drawing. Map mode only (3D buildings can still be rising). Old tiles stay marked as used (prepare).
+    // Hook TESTAPP_OUTGOING_REUSE (1 on, 0 = always re-draw). Count: gl3d outgoingReuse.
+    private Tile[] outFrom; private long outStart; private double outX, outY, outUnit; private float outPitch, outBearing, outZ;
+    private int outW, outH, outMode; private boolean outApple; private IosRoadStyles outStyles;
+    private long perfOutgoingReuse;
+    private boolean outgoingUnchanged(Scene v, IosRoadStyles styles, float z) {
+        boolean same = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_OUTGOING_REUSE", 1d) >= 0.5
+                && v.mode == NativeMapView.MODE_MAP && outFrom == transitionFrom && outStart == transitionStart
+                && outX == v.x && outY == v.y && outUnit == v.unit && outPitch == v.pitch && outBearing == v.bearing && outZ == z
+                && outW == width && outH == height && outMode == v.mode && outApple == v.appleColors && outStyles == styles;
+        outFrom = transitionFrom; outStart = transitionStart; outX = v.x; outY = v.y; outUnit = v.unit; outPitch = v.pitch;
+        outBearing = v.bearing; outZ = z; outW = width; outH = height; outMode = v.mode; outApple = v.appleColors; outStyles = styles;
+        return same;
+    }
     private void drawOutgoingScene(Scene outgoing, IosRoadStyles styles, float z) {
         beginLayer(owner, width, height);
         begin(owner, width, height); // opaque ground, with the layer's own depth/stencil attachment
@@ -775,7 +861,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         long tileStart = System.nanoTime();   // DEBUG perf: split frame time into first-draw (upload) vs resident tiles
         if (!prepare(tile, s)) return false;
         Cached item = cache.get(g.gpuId);
-        BuildingFootprints footprints = item.drawFootprints ? item.footprints : null;
+        BuildingFootprints footprints = item.drawFootprints && footprintsEverywhere(s) ? item.footprints : null;
         drawPrepared(tile, s, styles, z, g, item, footprints);
         long spent = System.nanoTime() - tileStart;
         if (fresh) { freshNanosFrame += spent; freshTilesFrame++; } else residentNanosFrame += spent;
@@ -940,6 +1026,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             for (int i = 0; i < g.surfaces.length; i++) {
                 NativeMapGeometry.SurfaceGroup surface = g.surfaces[s.appleColors ? item.surfaces[i] : i];
                 if (detailed3d || Integer.valueOf(3).equals(surface.attrs.get(100))) continue;   // ground: drawn first above
+                if (Integer.valueOf(0).equals(surface.attrs.get(100)) && !roadBedsEverywhere(s)) continue;   // road bed: all or none
                 int color = s.appleColors ? styles.appleFill(surface.style, surface.variant, z)
                         : styles.fill(surface.style, z);
                 if ((color >>> 24) != 0) path(item, surface.path, tile, tx, ty, unit, 0, color, 0, 0, 0, 0);
@@ -1198,6 +1285,47 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
     }
     private long perfFarFlat, perfFarTreeSkip, perfTallTiles, perfTinyTiles, perfSectionTiles;
 
+    // Building shapes all on screen or none (Claude 2026-12-08, user screenshot 8:52 tilted Map mode: "I don't like that
+    // there are building shapes that then abruptly stop. It should be all on the screen or nothing"). Building shapes
+    // exist only on z14 tiles (NativeTileClient.BUILDING_MAP_LEVEL); a tilted view asks for coarser tiles far away
+    // (view lod=12:3,14:12), so shapes ended in a hard line. Rule: draw the flat building shapes only when EVERY tile the
+    // view asks for (Scene.required, the exact plan, not transient stand-ins) is at the building level; else none at all.
+    // Live hook TESTAPP_FOOTPRINTS_ALL_OR_NONE (1 on, 0 = old per-tile behaviour). gl3d footprintsHiddenFrames.
+    // Grey road surfaces all on screen or none (Claude 2026-12-08, user screenshot 9:00 tilted Map: "Even if the actual
+    // data was coarse it should LOOK seamless in terms of color and shape"; "Mostly the white roads"). Host probe
+    // /tmp/seamprobe: Manhattan s20 roads carry identical attrs at z12 1206/1539 and z14 4826/6156, but only the z14
+    // style-58 tile has PINERoadBed (100=0, style 7205: alpha 0 to z13, fades in to #b3b3b3 at z14) covering 15% of the
+    // tile; the z12 tile has none. So near z14 rows showed grey road beds over the white streets and far z12 rows white
+    // streets, with a hard line between. Same rule as the building shapes (Google US8937627: one style for the whole view):
+    // draw the flat road beds only when every planned tile is at the z14 level. Hook TESTAPP_ROADBED_ALL_OR_NONE (1 on,
+    // 0 old per-tile). gl3d roadBedHiddenFrames. 3D near tiles keep their 3D road beds (drawDetailedTile, unchanged).
+    private Scene roadBedScene; private boolean roadBedScenePass; private long perfRoadBedHidden;
+    private boolean roadBedsEverywhere(Scene s) {
+        if (s == roadBedScene) return roadBedScenePass;
+        boolean pass = true;
+        if (com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_ROADBED_ALL_OR_NONE", 1d) >= 0.5) {
+            double fineSpan = Math.scalb(1.0, 12 - NativeTileClient.BUILDING_MAP_LEVEL);
+            Tile[] plan = s.required != null && s.required.length > 0 ? s.required : s.tiles;
+            for (Tile t : plan) if (t.span > fineSpan * 1.0001) { pass = false; break; }
+        }
+        if (!pass) perfRoadBedHidden++;
+        roadBedScene = s; roadBedScenePass = pass;
+        return pass;
+    }
+    private Scene footprintScene; private boolean footprintScenePass; private long perfFootprintsHidden;
+    private boolean footprintsEverywhere(Scene s) {
+        if (s == footprintScene) return footprintScenePass;
+        boolean pass = true;
+        if (com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_FOOTPRINTS_ALL_OR_NONE", 1d) >= 0.5) {
+            double buildingSpan = Math.scalb(1.0, 12 - NativeTileClient.BUILDING_MAP_LEVEL);
+            Tile[] plan = s.required != null && s.required.length > 0 ? s.required : s.tiles;
+            for (Tile t : plan) if (t.span > buildingSpan * 1.0001) { pass = false; break; }
+        }
+        if (!pass) perfFootprintsHidden++;
+        footprintScene = s; footprintScenePass = pass;
+        return pass;
+    }
+
     // Existing buildings never vanish while the view changes (Claude 2026-12-08, user: "when zoom and pan sometimes the
     // building layer would disappear and then reappear ... I don't want the existing buildings to disappear").
     // VERIFIED cause (phone log 2026-12-08 12:34Z, build 60eeb44, 3D): cacheDiag uniformUp=2 at 90.4 s and 97.5 s = the
@@ -1257,7 +1385,11 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
         // TESTAPP_BUILDING_TALL_PX (32); at any zoom a tile whose tallest building is under TESTAPP_BUILDING_MIN_PX
         // (2) on screen is skipped (its triangles cannot be seen). Per tile, not per building: the mesh has no
         // building ids. gl line: tallTiles, tinyTiles, sectionTiles.
-        double tallPxMin = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_BUILDING_TALL_PX", 32d);
+        // OFF by default (2026-12-08, user screenshot 8:52 "neither look right"; log gl3d tallTiles=618-763 at zoom < 15):
+        // the rule is per TILE (the mesh has no building ids), so a tile with one tall tower drew ALL its buildings and
+        // the near half of the view showed every building below zoom 15 with a hard edge where coarser tiles begin.
+        // Needs per-building height filtering before it can be turned back on (live key, value in px).
+        double tallPxMin = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_BUILDING_TALL_PX", Double.POSITIVE_INFINITY);
         double tinyPx = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_BUILDING_MIN_PX", 2d);
         double riseMs = com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_BUILDING_RISE_MS", 1000d);
         long nowNs = System.nanoTime();
@@ -1495,6 +1627,8 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
     private long freshNanosFrame, residentNanosFrame, freshTilesFrame;
     private long perfFreshMaxNanos, perfFreshTiles, perfResidentMaxNanos;
     private long uploadNanosFrame, stencilNanosFrame, directNanosFrame, treeNanosFrame, perfTreeMax;
+    static final java.util.concurrent.atomic.AtomicLong SORT_BUILDS = new java.util.concurrent.atomic.AtomicLong();   // prepareOrder rebuilds (gl3d sortBuilds)
+    private long perfOnceDraws, onceDrawsFrame;   // single-pass translucent draws (gl3d onceDraws/f, slowFrame once)
     private static final long UPLOAD_TIME_BUDGET_NS = 4_000_000L;   // of an 11.1 ms (90 Hz) frame
     private int uploadPiecesFrame; private long perfPiecesMax, perfUploadBytesMax;
     private long perfUploadMax, perfStencilMax, perfDirectMax, perfLate, perfEvicted;
@@ -1522,10 +1656,21 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
             item.bytes += path.byteSize(); gpuBytes += path.byteSize();
             item.paths.put(path.gpuId, id);
         }
-        boolean direct = (color >>> 24) == 255 && (path.isStroke() || path.isTriangles());
+        boolean unionSafe = path.isStroke() || path.isTriangles();
+        boolean direct = (color >>> 24) == 255 && unionSafe;
+        // See-through union-safe paths go to the native single-pass stencil draw (tile_gpu_renderer draw(): direct=true
+        // with alpha < 255) instead of clear + mark + cover. Hook TESTAPP_STENCIL_ONCE (1 on, 0 = old 3-step path).
+        // Triangle fills stay on the old winding path when see-through (Codex UI review 2026-12-08): two overlapping
+        // triangles with opposite winding cancel under the winding count but would get one coat under single-pass.
+        // Hook TESTAPP_STENCIL_ONCE_TRIS (0 = strokes only, the safe default; 1 = also see-through triangle fills).
+        boolean onceSafe = path.isStroke()
+                || (path.isTriangles() && com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_STENCIL_ONCE_TRIS", 0d) >= 0.5);
+        boolean once = !direct && onceSafe && (color >>> 24) != 0
+                && com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_STENCIL_ONCE", 1d) >= 0.5;
+        if (once) { perfOnceDraws++; onceDrawsFrame++; }
         long t = System.nanoTime();   // DEBUG: masked (stencil) vs direct draw submission time
         draw(owner, id, tx, ty, unit, tile.left, 1 - tile.bottom, tile.right, 1 - tile.top,
-                radius, color, a, b, c, stripe, direct);
+                radius, color, a, b, c, stripe, direct || once);
         if (direct) directNanosFrame += System.nanoTime() - t; else stencilNanosFrame += System.nanoTime() - t;
     }
 
@@ -1539,6 +1684,7 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
     private long perfLabelNanos, perfLabelMax, perfLabelAgain;
     private void perf(long started, int tiles) {
         long spent = System.nanoTime() - started;
+        mapNanosFrame = spent;
         long s = stats(owner);
         perfFrames++; perfNanos += spent; perfMax = Math.max(perfMax, spent);
         perfDirect += s >>> 32; perfStencil += s & 0xffffffffL; perfTiles += tiles; perfDeferred += deferredThisFrame;
@@ -1572,11 +1718,13 @@ final class NativeGpuRenderer implements GLSurfaceView.Renderer {
                     perfCoverFades, perfEmptyFrames, perfEmptyScene, perfEmptyNoFade));
             // Separate line (the gl line above is cut at DiagLog MAX_LINE 600 characters).
             DiagLog.log(String.format(java.util.Locale.US,
-                    "gl3d farFlat=%d farTreeSkip=%d tallTiles=%d tinyTiles=%d sectionTiles=%d keptBuildingDraws=%d keptBuildingTiles=%d"
-                    + " triFull/f=%d triDrawn/f=%d lodPaths/f=%d lodUploads=%d lodBuiltKB=%d",
-                    perfFarFlat, perfFarTreeSkip, perfTallTiles, perfTinyTiles, perfSectionTiles, perfKeptBuildingDraws, keptBuildings.size(),
-                    perfTriFull / perfFrames, perfTriDrawn / perfFrames, perfLodPaths / perfFrames, perfLodUploads, TilePath.LOD_BYTES.get() >> 10));
-            perfKeptBuildingDraws = 0;
+                    "gl3d footprintsHiddenFrames=%d farFlat=%d farTreeSkip=%d tallTiles=%d tinyTiles=%d sectionTiles=%d keptBuildingDraws=%d keptBuildingTiles=%d"
+                    + " triFull/f=%d triDrawn/f=%d lodPaths/f=%d lodUploads=%d lodBuiltKB=%d roadBedHiddenFrames=%d sortBuilds=%d onceDraws/f=%d outgoingReuse=%d",
+                    perfFootprintsHidden, perfFarFlat, perfFarTreeSkip, perfTallTiles, perfTinyTiles, perfSectionTiles, perfKeptBuildingDraws, keptBuildings.size(),
+                    perfTriFull / perfFrames, perfTriDrawn / perfFrames, perfLodPaths / perfFrames, perfLodUploads, TilePath.LOD_BYTES.get() >> 10,
+                    perfRoadBedHidden, SORT_BUILDS.getAndSet(0), perfOnceDraws / perfFrames, perfOutgoingReuse));
+            perfOnceDraws = 0; perfOutgoingReuse = 0;
+            perfKeptBuildingDraws = 0; perfFootprintsHidden = 0; perfRoadBedHidden = 0;
             perfFarFlat = perfFarTreeSkip = perfTallTiles = perfTinyTiles = perfSectionTiles = 0;
             perfTriFull = perfTriDrawn = perfLodPaths = perfLodUploads = 0;
             perfMaterialWait = 0; perfHoldMixed = 0; perfCoverFades = perfEmptyFrames = perfEmptyScene = perfEmptyNoFade = 0;

@@ -61,6 +61,9 @@ final class DiagLog {
      *  Contract: only the 2 s Flyover summary gets 8192 chars; all other lines keep 600, and total queued characters
      *  keep the old 3000*600 bound. Logcat may truncate independently; uploader sends the retained complete line.
      *  Verification: source/parse review only; no Android build or runtime was requested. */
+    /** True when this build uploads diagnostics (debuggable); FrameDiag starts its sampler thread only then. */
+    static boolean enabled() { return enabled; }
+
     static void log(String line) {
         // Wrapper diagnostics obey the app's own enablement and SDK batching, including non-debug builds.
         java.util.function.Consumer<String> sink = diagnostics;

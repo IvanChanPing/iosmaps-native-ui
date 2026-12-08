@@ -41,9 +41,11 @@ public final class NativeMapView extends GLSurfaceView {
     private long uiNanosSum, uiNanosMax;   // DEBUG perf: declared before frameRefresh (JLS 8.3.3 forward-reference rule)
     private final Runnable frameRefresh = () -> {
         long started = System.nanoTime();
+        FrameDiag.uiStart(); FrameDiag.uiActive(getDisplay() == null ? 0f : getDisplay().getRefreshRate(), false);
         refreshQueued = false;
         updateVisible();
         publishFrame();
+        FrameDiag.uiEnd(drawable.size());   // DEBUG: slow camera refresh split (FrameDiag 2026-12-08)
         long spent = System.nanoTime() - started;   // DEBUG perf: main-thread cost of one camera refresh
         uiNanosSum += spent; uiNanosMax = Math.max(uiNanosMax, spent);
     };
@@ -93,6 +95,7 @@ public final class NativeMapView extends GLSurfaceView {
         gpu.setTile3dCallbacks(g -> post(() -> { if (tiles != null) tiles.release3dCpu(g); }),
                 g -> post(() -> { if (tiles != null) tiles.reload3d(g); }));
         setRenderMode(RENDERMODE_WHEN_DIRTY);
+        FrameDiag.startSampler(context);   // DEBUG once-a-second GC/thread/CPU-clock/thermal/refresh-rate line
         setContentDescription("Native map. Drag to pan. Pinch to zoom.");
         setFocusable(true);
 
@@ -318,6 +321,7 @@ public final class NativeMapView extends GLSurfaceView {
                 }
                 if (bl <= br) { left = bl; right = br; top = bt; bottom = bb; }   // neighbour prefetch rings only the finest tiles
             }
+            FrameDiag.uiLap(FrameDiag.U_LOD);
             boolean windowChanged = lodKeys != null ? !java.util.Arrays.equals(lodKeys, coverageLod)
                     : coverageLod != null || z != coverageLevel || left != coverageLeft
                     || right != coverageRight || top != coverageTop || bottom != coverageBottom;
@@ -338,6 +342,7 @@ public final class NativeMapView extends GLSurfaceView {
                 coverageLeft = left; coverageRight = right;
                 coverageTop = top; coverageBottom = bottom;
             }
+            FrameDiag.uiLap(FrameDiag.U_WINDOW);
             List<Placement> priority = new ArrayList<>(visible);
             priority.sort((a, b) -> Double.compare(a.distance(centerX, centerY), b.distance(centerX, centerY)));
             LinkedHashSet<TileKey> keys = new LinkedHashSet<>();
@@ -391,11 +396,14 @@ public final class NativeMapView extends GLSurfaceView {
             java.util.HashSet<TileKey> primarySet = new java.util.HashSet<>(primary);
             List<TileKey> ring = new ArrayList<>();   // the one-tile border withBorder added (normal priority, Forbid-Holes style)
             for (TileKey k : planned) if (!primarySet.contains(k)) ring.add(k);
+            FrameDiag.uiLap(FrameDiag.U_PLAN);
             if (windowChanged) tiles.setWarm3dAhead(mode == MODE_MAP ? keysFor3dTilt() : java.util.Collections.emptyList());
             tiles.update(planned, visibleKeys, ring, standIn);
+            FrameDiag.uiLap(FrameDiag.U_UPDATE);
             List<TileKey> requests = new ArrayList<>();
             for (Placement placement : visible) requests.add(placement.key);
             List<TileStore.DrawTile> coverage = tiles.coverage(requests);
+            FrameDiag.uiLap(FrameDiag.U_COVERAGE);
             tracePerf(z, visible.size(), coverage);
             if (!windowChanged && coverage == lastCoverage) return;
             drawable.clear();
@@ -413,6 +421,7 @@ public final class NativeMapView extends GLSurfaceView {
             }
             mergeAdjacentCoverage();
             lastCoverage = coverage;
+            FrameDiag.uiLap(FrameDiag.U_DRAWABLE);
         } else {
             visible.clear();
             drawable.clear();
@@ -709,6 +718,7 @@ public final class NativeMapView extends GLSurfaceView {
         NativeGpuRenderer.Scene snapshot = new NativeGpuRenderer.Scene(sceneTiles, centerX, centerY, unit(),
                 getResources().getDisplayMetrics().density, pitch, mode, bearing, appleColors, satelliteScene);
         gpu.submit(snapshot);
+        FrameDiag.submitted();
         if (planFlyover && mode == MODE_FLYOVER && live != null)   // palette taps do not replan Flyover tiles
             live.plan(new LiveFlyover.Cam(centerX, centerY, unit(), pitch, bearing, getWidth(), getHeight()));
         requestRender();
@@ -936,6 +946,26 @@ public final class NativeMapView extends GLSurfaceView {
         appleColors = enabled;
         publishFrame(false);
     }
+    // Screen refresh choice (Claude 2026-12-08, user: "I want 60 90 120 opt"). FrameDiag log 6d9ad2d: displayModes
+    // current=60 Hz on a phone that supports 60/90/120, so every map frame waited for a 60 Hz slot. MapActivity's
+    // "Screen ... Hz" button pins the window display mode (preferredDisplayModeId) and this asks the map surface for the
+    // same rate (Surface.setFrameRate, API 30+; docs: a hint by default, the mode pin is what forces it). Re-applied
+    // whenever the surface is created again. 0 = no request (system default). Log: "refreshRate surface ...".
+    private float frameRateHz;
+    public void setFrameRateHz(float hz) { frameRateHz = hz; applyFrameRate(); }
+    private void applyFrameRate() {
+        if (!(frameRateHz > 0f) || android.os.Build.VERSION.SDK_INT < 30) return;
+        android.view.Surface surface = getHolder().getSurface();
+        if (surface == null || !surface.isValid()) return;
+        try {
+            if (android.os.Build.VERSION.SDK_INT >= 31) surface.setFrameRate(frameRateHz,
+                    android.view.Surface.FRAME_RATE_COMPATIBILITY_DEFAULT, android.view.Surface.CHANGE_FRAME_RATE_ALWAYS);
+            else surface.setFrameRate(frameRateHz, android.view.Surface.FRAME_RATE_COMPATIBILITY_DEFAULT);
+            DiagLog.log("refreshRate surface hz=" + frameRateHz);
+        } catch (RuntimeException error) { DiagLog.log("refreshRate surface failed " + error); }
+    }
+    @Override public void surfaceCreated(android.view.SurfaceHolder holder) { super.surfaceCreated(holder); applyFrameRate(); }
+
     /** Purpose: retain loader choice before lazy creation and switch without resetting camera/GPU.
      * Invocation: MapActivity's loader switch. Contract: UI flag; live owner posts planner work.
      * Visual: Flyover remains at the same camera. Verification: parse/host tests; UI unbuilt. */
@@ -1000,6 +1030,7 @@ public final class NativeMapView extends GLSurfaceView {
 
     private boolean pinchedThisGesture;
     @Override public boolean onTouchEvent(MotionEvent event) {
+        FrameDiag.uiActive(getDisplay() == null ? 0f : getDisplay().getRefreshRate(), true);   // DEBUG vsync-gap monitor
         if (event.getActionMasked() == MotionEvent.ACTION_DOWN) {
             pinchedThisGesture = false;
             if (userTouchListener != null) userTouchListener.run();   // nav follow camera pauses when the user moves the map
@@ -1015,6 +1046,8 @@ public final class NativeMapView extends GLSurfaceView {
         return true;
     }
     @Override public boolean performClick() { super.performClick(); return true; }
+    // DEBUG FrameDiag (2026-12-08): stamp when a frame is asked for, so the GL side can measure swap/queue wait.
+    @Override public void requestRender() { FrameDiag.requested(); super.requestRender(); }
 
     // Responsive pinch (Claude 2026-12-01; user: "zoom pinch should be more responsive"). Android's ScaleGestureDetector
     // starts only when the finger span is >= config_minScalingSpan (25-27 mm in AOSP) AND has changed by more than

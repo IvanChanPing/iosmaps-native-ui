@@ -149,6 +149,29 @@ public final class NativeMapHost extends FrameLayout {
         if (tiles != null) tiles.trimMemory(level);
         map.trimMemory(level);
     }
+    /** Purpose: screen refresh rate for the map, ported from the test app's MapActivity.applyRefreshRate (b7c28c1).
+     * Its FrameDiag log showed the phone holding the map window at 60 Hz although it supports 60/90/120, so every frame
+     * waited for a 60 Hz slot. Pins the window to the display mode with {@code hz} at the current resolution
+     * (preferredDisplayModeId) and asks the map surface for the same rate. Invocation: MainActivity.onCreate, UI thread;
+     * hz comes from live hook NATIVE_UI_HZ (default 120, 0 = leave the system default). Logs "refreshRate pick/now". */
+    public void applyRefreshRate(android.app.Activity activity, int hz) {
+        if (hz <= 0) return;
+        android.hardware.display.DisplayManager dm = activity.getSystemService(android.hardware.display.DisplayManager.class);
+        android.view.Display display = dm == null ? null : dm.getDisplay(android.view.Display.DEFAULT_DISPLAY);
+        int modeId = 0;
+        if (display != null) {
+            android.view.Display.Mode current = display.getMode();
+            for (android.view.Display.Mode m : display.getSupportedModes())
+                if (m.getPhysicalWidth() == current.getPhysicalWidth() && m.getPhysicalHeight() == current.getPhysicalHeight()
+                        && Math.abs(m.getRefreshRate() - hz) < 1f) { modeId = m.getModeId(); break; }
+        }
+        android.view.WindowManager.LayoutParams lp = activity.getWindow().getAttributes();
+        lp.preferredDisplayModeId = modeId;
+        activity.getWindow().setAttributes(lp);
+        map.setFrameRateHz(hz);
+        DiagLog.log("refreshRate pick hz=" + hz + " modeId=" + modeId);
+        if (display != null) map.postDelayed(() -> DiagLog.log("refreshRate now hz=" + display.getRefreshRate()), 1000);
+    }
     public void onPause() {
         NavGlLayer.trace("mapLifecycle pause preserve=" + map.getPreserveEGLContextOnPause());
         cancelAnimation(true); markers.cancelPick(); map.onPause();
