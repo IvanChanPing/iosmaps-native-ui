@@ -1,5 +1,7 @@
 # Changelog
 
+- 2026-12-08 UTC — Brought in the test app's latest map updates: fewer memory crashes (the flat map no longer keeps 3D data, and the map frees memory when the phone runs low), zoom-out now shows one complete blurrier view and fades to the sharp one instead of tiles popping in one by one, a ring of tiles around the view loads early so panning and zooming out leave fewer gaps, tilted 3D loads far areas at lower detail with buildings from zoom 15 rising in at the edge, faster tile loading, and smoother frames. The fix that keeps the map loaded when you start a screen recording stays.
+
 - 2026-12-08 UTC — Map loading fixes: starting a screen recording (or any short pause) no longer wipes the map and reloads it. When you zoom out, a blurry overview of the new area now loads first instead of leaving blank patches while street detail loads. The map also logs what it is loading so these gaps can be measured.
 
 - 2026-12-08 UTC — Fixed: picking an address from the search suggestions dropped the pin in the wrong spot (up to a few blocks away). The app now looks up the exact building before showing the pin; this also applies to Add Stop.

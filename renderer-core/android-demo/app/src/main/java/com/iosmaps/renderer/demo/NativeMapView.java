@@ -36,6 +36,7 @@ public final class NativeMapView extends GLSurfaceView {
     private NativeGpuRenderer.Tile[] sceneTiles;
     private List<TileStore.DrawTile> lastCoverage;
     private int coverageLevel = -1, coverageLeft, coverageRight, coverageTop, coverageBottom;
+    private int[] coverageLod;   // TileLod {z,rawX,y} triples of the current visible set; null = single-level path
     private boolean refreshQueued;
     private long uiNanosSum, uiNanosMax;   // DEBUG perf: declared before frameRefresh (JLS 8.3.3 forward-reference rule)
     private final Runnable frameRefresh = () -> {
@@ -88,6 +89,9 @@ public final class NativeMapView extends GLSurfaceView {
         setPreserveEGLContextOnPause(true);
         setRenderer(gpu);
         gpu.setRenderAgain(this::requestRender);   // upload-budget follow-up frames (GLSurfaceView.requestRender is thread-safe)
+        // OOM step 2 (2026-12-07): GL thread -> UI thread notices; TileStore drops / re-reads a tile's Java 3D copy.
+        gpu.setTile3dCallbacks(g -> post(() -> { if (tiles != null) tiles.release3dCpu(g); }),
+                g -> post(() -> { if (tiles != null) tiles.reload3d(g); }));
         setRenderMode(RENDERMODE_WHEN_DIRTY);
         setContentDescription("Native map. Drag to pan. Pinch to zoom.");
         setFocusable(true);
@@ -160,7 +164,8 @@ public final class NativeMapView extends GLSurfaceView {
     // Verification: source/parse checks; provider replacement on-device unverified.
     public void setTileStore(TileStore value) {
         tiles = value;
-        coverageLevel = -1;
+        if (value != null) value.setMode3d(mode == MODE_3D);
+        coverageLevel = -1; coverageLod = null;
         lastCoverage = null;
         refreshVisible();
     }
@@ -280,14 +285,55 @@ public final class NativeMapView extends GLSurfaceView {
             int right = (int) Math.floor((centerX + exR / unit()) / span);
             int top = Math.max(0, (int) Math.floor((centerY + exT / unit()) / span));
             int bottom = Math.min(extent - 1, (int) Math.floor((centerY + exB / unit()) / span));
-            boolean windowChanged = z != coverageLevel || left != coverageLeft
+            // Per-tile detail (Claude 2026-12-07, user: "the lag"): tilted far ground uses coarser tiles, iOS FlatTileSelector
+            // rule (TileLod). Flat camera = identical grid. Live hooks TESTAPP_TILE_LOD (1 on / 0 = old single level),
+            // TESTAPP_TILE_LOD_BIAS (0 = iOS default; higher = coarser). Satellite keeps its own single raster level.
+            int[] lodKeys = null;
+            // Buildings to the horizon (Claude 2026-12-07, user choice): buildings exist only on the finest (z14) tiles, so
+            // coarse far tiles cut them off mid-screen. In 3D at style zoom >= TESTAPP_BUILDINGS_HORIZON_Z (default 15, the
+            // same scale as Google's zoom; Google shows 3D buildings from 17) every visible tile stays at the finest level -
+            // host count: <= 10 tiles at zoom 15+ pitch 60 (vs 30-48 at ~13.6, the lag case, which keeps per-tile LOD).
+            double styleZoom = Math.log(16.0 * unit() / getResources().getDisplayMetrics().density) / Math.log(2);
+            boolean buildingsToHorizon = mode == MODE_3D
+                    && styleZoom >= buildingsHorizonZ();
+            // 2026-12-08: 006e428 briefly defaulted this off; the user clarified "you should be on 15 or more for buildings",
+            // so it is back at 15 and NativeGpuRenderer.drawBuildingPass draws no buildings below TESTAPP_BUILDINGS_MIN_Z (15).
+            if (mode != MODE_SATELLITE && !buildingsToHorizon
+                    && com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_TILE_LOD", 1d) >= 0.5) {
+                java.util.TreeSet<Integer> available = new java.util.TreeSet<>();
+                for (int d = 0; d <= z; d++) { int lv = tiles.levelFor(d); if (lv <= z) available.add(lv); }
+                available.add(z);
+                int[] levels = new int[available.size()];
+                int li = 0; for (int lv : available) levels[li++] = lv;
+                List<int[]> picked = TileLod.select(levels, centerX, centerY, unit(), getWidth(), getHeight(), pitch, bearing,
+                        NativeGpuRenderer.BUILDING_FOV_DEG, centerX + exL / unit(), centerY + exT / unit(),
+                        centerX + exR / unit(), centerY + exB / unit(),
+                        com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_TILE_LOD_BIAS", 0d));
+                lodKeys = new int[picked.size() * 3];
+                int bl = Integer.MAX_VALUE, br = Integer.MIN_VALUE, bt = Integer.MAX_VALUE, bb = Integer.MIN_VALUE;
+                for (int i = 0; i < picked.size(); i++) {
+                    int[] p = picked.get(i);
+                    lodKeys[3 * i] = p[0]; lodKeys[3 * i + 1] = p[1]; lodKeys[3 * i + 2] = p[2];
+                    if (p[0] == z) { bl = Math.min(bl, p[1]); br = Math.max(br, p[1]); bt = Math.min(bt, p[2]); bb = Math.max(bb, p[2]); }
+                }
+                if (bl <= br) { left = bl; right = br; top = bt; bottom = bb; }   // neighbour prefetch rings only the finest tiles
+            }
+            boolean windowChanged = lodKeys != null ? !java.util.Arrays.equals(lodKeys, coverageLod)
+                    : coverageLod != null || z != coverageLevel || left != coverageLeft
                     || right != coverageRight || top != coverageTop || bottom != coverageBottom;
             if (windowChanged) {
                 visible.clear();
-                for (int y = top; y <= bottom; y++) for (int x = left; x <= right; x++) {
+                if (lodKeys != null) {
+                    for (int i = 0; i < lodKeys.length; i += 3) {
+                        int lz = lodKeys[i], lx = lodKeys[i + 1], ly = lodKeys[i + 2];
+                        double lspan = Math.scalb(1.0, 12 - lz);
+                        visible.add(new Placement(new TileKey(lz, Math.floorMod(lx, 1 << lz), ly), lx * lspan, ly * lspan, lspan));
+                    }
+                } else for (int y = top; y <= bottom; y++) for (int x = left; x <= right; x++) {
                     int wrapped = Math.floorMod(x, extent);
                     visible.add(new Placement(new TileKey(z, wrapped, y), x * span, y * span, span));
                 }
+                coverageLod = lodKeys;
                 coverageLevel = z;
                 coverageLeft = left; coverageRight = right;
                 coverageTop = top; coverageBottom = bottom;
@@ -311,6 +357,7 @@ public final class NativeMapView extends GLSurfaceView {
             // visible tiles, load the few tiles covering the view 4 levels out. Apple's fallback
             // (native_coverage.hpp, up to 5 ancestors) then always has something to draw while detail loads.
             List<TileKey> primary = new ArrayList<>(visibleKeys);
+            List<TileKey> standIn = new ArrayList<>();   // the coarse levels below: normal priority (TileStore stand-in keys)
             // Two levels (z-2 then z-4): zooming out shows a sharper stand-in sooner; both are inside Apple's
             // 5-ancestor fallback. levelFor maps to the manifest's real levels (style 1: 1-8,10,12,14).
             for (int prefetchZ : new int[] {tiles.levelFor(z - 2), tiles.levelFor(z - 4)})
@@ -323,16 +370,29 @@ public final class NativeMapView extends GLSurfaceView {
                 int pb = Math.min(pExtent - 1, (int) Math.floor((centerY + exB / unit()) / pSpan));
                 for (int y = pt; y <= pb; y++) for (int x = pl; x <= pr; x++) {
                     TileKey key = new TileKey(prefetchZ, Math.floorMod(x, pExtent), y);
-                    if (!primary.contains(key)) primary.add(key);
+                    if (!primary.contains(key)) { primary.add(key); standIn.add(key); }
+                }
+                // Coarse ring (Claude 2026-12-08, user: fast zoom-out to an area never loaded went blank). MapLibre's
+                // pan tiles (tile_pyramid.cpp) cover only the view 4 levels out, so a zoom-out wider than that view shows
+                // background. Google US9569463B1: pre-fetch radius grows at coarser zoom levels while the amount of data
+                // stays constant. So only the coarsest prefetch level also loads a ring of tiles around the view; after
+                // the cover, so it never delays it. Hook TESTAPP_STANDIN_RING (tiles of ring, 0 = off).
+                int ringN = prefetchZ == tiles.levelFor(z - 4)
+                        ? (int) Math.max(0, com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_STANDIN_RING", 1d)) : 0;
+                for (int y = Math.max(0, pt - ringN); y <= Math.min(pExtent - 1, pb + ringN); y++)
+                for (int x = pl - ringN; x <= pr + ringN; x++) {
+                    if (x >= pl && x <= pr && y >= pt && y <= pb) continue;
+                    TileKey key = new TileKey(prefetchZ, Math.floorMod(x, pExtent), y);
+                    if (!primary.contains(key)) { primary.add(key); standIn.add(key); }
                 }
             }
-            // Coverage first: the existing coarsest tier must not queue behind the detail it covers.
-            // Stable ordering retains center-first detail and keeps the sharper ancestor/border speculative.
-            final int coverageZoom = tiles.levelFor(z - 4);
-            if (coverageZoom < z) primary.sort((a, b) -> Integer.compare(
-                    a.z == coverageZoom ? 0 : 1, b.z == coverageZoom ? 0 : 1));
-            tiles.update(TileRequestPlan.withBorder(primary, z, left, right, top, bottom,
-                    centerX, centerY, span, tiles.requestCapacity()), visibleKeys);
+            List<TileKey> planned = TileRequestPlan.withBorder(primary, z, left, right, top, bottom,
+                    centerX, centerY, span, tiles.requestCapacity());
+            java.util.HashSet<TileKey> primarySet = new java.util.HashSet<>(primary);
+            List<TileKey> ring = new ArrayList<>();   // the one-tile border withBorder added (normal priority, Forbid-Holes style)
+            for (TileKey k : planned) if (!primarySet.contains(k)) ring.add(k);
+            if (windowChanged) tiles.setWarm3dAhead(mode == MODE_MAP ? keysFor3dTilt() : java.util.Collections.emptyList());
+            tiles.update(planned, visibleKeys, ring, standIn);
             List<TileKey> requests = new ArrayList<>();
             for (Placement placement : visible) requests.add(placement.key);
             List<TileStore.DrawTile> coverage = tiles.coverage(requests);
@@ -358,7 +418,7 @@ public final class NativeMapView extends GLSurfaceView {
             drawable.clear();
             sceneTiles = null;
             lastCoverage = null;
-            coverageLevel = -1;
+            coverageLevel = -1; coverageLod = null;
         }
     }
 
@@ -399,7 +459,7 @@ public final class NativeMapView extends GLSurfaceView {
             NavGlLayer.trace("view z=" + z + " zoom=" + zoom + " refreshes=" + traceFrames + " blankRefreshes=" + traceBlankFrames
                     + " maxBlankTiles=" + traceMaxBlank + "/" + visibleCount
                     + " pitchDeg=" + Math.toDegrees(pitch) + " bounds=" + coverageLeft + "," + coverageTop + ":" + coverageRight + "," + coverageBottom
-                    + " drawsExactParentChild=" + exactDraws + "/" + parentDraws + "/" + childDraws
+                    + " drawsExactParentChild=" + exactDraws + "/" + parentDraws + "/" + childDraws + lodDiag()
                     + String.format(java.util.Locale.US, " uiAvgMs=%.2f uiMaxMs=%.2f",
                     uiNanosSum / 1e6 / Math.max(1, traceFrames), uiNanosMax / 1e6) + thermalDiag());
             traceWindow = now; traceFrames = traceBlankFrames = traceMaxBlank = 0; uiNanosSum = uiNanosMax = 0;
@@ -501,6 +561,33 @@ public final class NativeMapView extends GLSurfaceView {
         removeCallbacks(tiltStep);
         postOnAnimation(tiltStep);
     }
+    // Purpose (Claude 2026-12-07, user: "I want the buildings to appear before the camera tilts"): Map -> 3D first loads and
+    // uploads the 3D buildings of the on-screen tiles with the camera still flat (they show as roofs from above), then
+    // tilts. NativeGpuRenderer.pending3d() counts exact on-screen tiles still missing 3D layers. Safety limit: live key
+    // TESTAPP_3D_PRELOAD_MAX_MS (default 1500; 0 = old behaviour, tilt at once). Log line: 3dPreload.
+    private float pendingTilt = Float.NaN;
+    private long pendingTiltSince, pendingTiltFrames;
+    private static long preload3dMaxMs() {
+        return (long) com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_3D_PRELOAD_MAX_MS", 1500d);
+    }
+    private void holdTiltFor3d(float target) {
+        pendingTilt = target;
+        pendingTiltSince = android.os.SystemClock.uptimeMillis();
+        pendingTiltFrames = gpu.frames3d();
+        postDelayed(tiltAfter3d, 32);
+    }
+    private final Runnable tiltAfter3d = new Runnable() {
+        @Override public void run() {
+            if (mode != MODE_3D || Float.isNaN(pendingTilt)) return;
+            long waited = android.os.SystemClock.uptimeMillis() - pendingTiltSince;
+            boolean ready = gpu.frames3d() > pendingTiltFrames + 1 && gpu.pending3d() == 0;
+            if (!ready && waited < preload3dMaxMs()) { requestRender(); postDelayed(this, 32); return; }
+            DiagLog.log("3dPreload v=1 ready=" + ready + " waitedMs=" + waited + " pending=" + gpu.pending3d());
+            float target = pendingTilt;
+            pendingTilt = Float.NaN;
+            animatePitchTo(target);
+        }
+    };
     private void stopMotion() {
         tilting = false;
         removeCallbacks(tiltStep);
@@ -518,6 +605,12 @@ public final class NativeMapView extends GLSurfaceView {
     @Override protected void onAttachedToWindow() {
         super.onAttachedToWindow();
         refreshVisible();
+    }
+    // Purpose (Claude 2026-12-07, OOM fix): forward Android's memory signal to the GPU tile cache (decoded tiles are
+    // trimmed by MapActivity via TileStore). Same contract as MapLibre MapView.onLowMemory / Google MapView.onTrimMemory.
+    void trimMemory(int level) {
+        DiagLog.log("memTrim v=1 level=" + level + " mode=" + MODE_NAMES[mode]);
+        gpu.trimMemory();
     }
     @Override protected void onDetachedFromWindow() {
         stopMotion();
@@ -556,6 +649,17 @@ public final class NativeMapView extends GLSurfaceView {
     // or change style order. Repeated passes allow four child cells to become one tile.
     // Visual: identical geographic coverage with fewer complete geometry replays.
     // Verification: boundary review and Java parser; real-device timing awaits build.
+    /** TileLod diag for the view line: visible tiles per level, e.g. " lod=12:2,14:16" (" lod=off" = single level). */
+    private String lodDiag() {
+        if (coverageLod == null) return " lod=off";
+        java.util.TreeMap<Integer, Integer> perLevel = new java.util.TreeMap<>();
+        for (int i = 0; i < coverageLod.length; i += 3) perLevel.merge(coverageLod[i], 1, Integer::sum);
+        StringBuilder out = new StringBuilder(" lod=");
+        for (java.util.Map.Entry<Integer, Integer> e : perLevel.entrySet())
+            out.append(out.length() > 5 ? "," : "").append(e.getKey()).append(':').append(e.getValue());
+        return out.toString();
+    }
+
     private void mergeAdjacentCoverage() {
         boolean changed;
         do {
@@ -625,7 +729,9 @@ public final class NativeMapView extends GLSurfaceView {
     // renderer's camera: perspective(30 deg) * translate(0,0,-D) * rotateX(-pitch), D = (height/2)/tan(15 deg)
     // (tile_gpu_renderer.hpp buildCamera). Camera sits at (0, -D sin p, D cos p) in flat px (y up); the pixel's ray
     // hits the ground plane z = 0. Pitch 0 returns exactly (x - width/2, y - height/2), the old flat mapping.
-    private void groundOffset(float sx, float sy, double[] out) {
+    private void groundOffset(float sx, float sy, double[] out) { groundOffset(sx, sy, out, pitch); }
+    // Same projection for any pitch (Claude 2026-12-08: warm-ahead asks what the 3D tilt will show without moving the camera).
+    private void groundOffset(float sx, float sy, double[] out, float pitch) {
         int w = getWidth(), h = getHeight();
         if (pitch == 0f || w <= 0 || h <= 0) { out[0] = sx - w / 2.0; out[1] = sy - h / 2.0; unrotate(out); return; }
         double tanH = Math.tan(Math.toRadians(NativeGpuRenderer.BUILDING_FOV_DEG) / 2), d = (h / 2.0) / tanH;
@@ -636,6 +742,58 @@ public final class NativeMapView extends GLSurfaceView {
         out[0] = t * ex;
         out[1] = -(-s * d + t * (c * ey + s));
         unrotate(out);
+    }
+    // Warm-ahead keys (Claude 2026-12-08, user "Ye" to: while Map is idle also prepare the far tiles 3D will need). The
+    // tiles the 3D view would request from this camera: same ground window + per-tile detail rule (TileLod) as
+    // updateVisible, but at the 3D mode pitch. Nearest first. Hook TESTAPP_WARM3D_AHEAD (1 on / 0 off). UI thread.
+    private static double buildingsHorizonZ() {
+        return com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_BUILDINGS_HORIZON_Z", 15d);
+    }
+    private List<TileKey> keysFor3dTilt() {
+        if (com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_WARM3D_AHEAD", 1d) < 0.5
+                || com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_TILE_LOD", 1d) < 0.5
+                || tiles == null || getWidth() <= 0 || getHeight() <= 0) return java.util.Collections.emptyList();
+        float p3d = modePitch(MODE_3D);
+        double[] g = new double[2];
+        double l = Double.MAX_VALUE, r = -Double.MAX_VALUE, t = Double.MAX_VALUE, b = -Double.MAX_VALUE;
+        for (int corner = 0; corner < 4; corner++) {
+            groundOffset((corner & 1) == 0 ? 0 : getWidth(), (corner & 2) == 0 ? 0 : getHeight(), g, p3d);
+            l = Math.min(l, g[0]); r = Math.max(r, g[0]); t = Math.min(t, g[1]); b = Math.max(b, g[1]);
+        }
+        int z = tiles.levelFor((int) Math.floor(12 + Math.log(zoom) / Math.log(2)));
+        double styleZoom = Math.log(16.0 * unit() / getResources().getDisplayMetrics().density) / Math.log(2);
+        if (styleZoom >= buildingsHorizonZ()) {   // 3D will ask every finest tile in the window (buildings to the horizon)
+            double span = Math.scalb(1.0, 12 - z);
+            int extent = 1 << z;
+            int gl = (int) Math.floor((centerX + l / unit()) / span), gr = (int) Math.floor((centerX + r / unit()) / span);
+            int gt = Math.max(0, (int) Math.floor((centerY + t / unit()) / span));
+            int gb = Math.min(extent - 1, (int) Math.floor((centerY + b / unit()) / span));
+            List<double[]> grid = new ArrayList<>();
+            for (int y = gt; y <= gb; y++) for (int x = gl; x <= gr; x++)
+                grid.add(new double[] {Math.hypot((x + 0.5) * span - centerX, (y + 0.5) * span - centerY), x, y});
+            grid.sort((a, c) -> Double.compare(a[0], c[0]));
+            List<TileKey> out = new ArrayList<>(grid.size());
+            for (double[] o : grid) out.add(new TileKey(z, Math.floorMod((int) o[1], extent), (int) o[2]));
+            return out;
+        }
+        java.util.TreeSet<Integer> available = new java.util.TreeSet<>();
+        for (int d = 0; d <= z; d++) { int lv = tiles.levelFor(d); if (lv <= z) available.add(lv); }
+        available.add(z);
+        int[] levels = new int[available.size()];
+        int li = 0; for (int lv : available) levels[li++] = lv;
+        List<int[]> picked = TileLod.select(levels, centerX, centerY, unit(), getWidth(), getHeight(), p3d, bearing,
+                NativeGpuRenderer.BUILDING_FOV_DEG, centerX + l / unit(), centerY + t / unit(),
+                centerX + r / unit(), centerY + b / unit(),
+                com.iosmaps.rea.flyover.FlyoverRules.INSTANCE.dbl("TESTAPP_TILE_LOD_BIAS", 0d));
+        List<double[]> order = new ArrayList<>();
+        for (int[] p : picked) {
+            double span = Math.scalb(1.0, 12 - p[0]);
+            order.add(new double[] {Math.hypot((p[1] + 0.5) * span - centerX, (p[2] + 0.5) * span - centerY), p[0], p[1], p[2]});
+        }
+        order.sort((a, c) -> Double.compare(a[0], c[0]));
+        List<TileKey> out = new ArrayList<>(order.size());
+        for (double[] o : order) { int oz = (int) o[1]; out.add(new TileKey(oz, Math.floorMod((int) o[2], 1 << oz), (int) o[3])); }
+        return out;
     }
     // Screen-aligned ground offset (x right, y down) -> map-aligned offset for the current bearing: the inverse of the
     // renderer's rotateZ(bearing) in flat px (y up). Bearing 0 leaves it unchanged.
@@ -801,7 +959,7 @@ public final class NativeMapView extends GLSurfaceView {
         }
         if (value == MODE_SATELLITE && tiles != null)
             tiles.update(java.util.Collections.emptyList(), java.util.Collections.emptyList());
-        if (value == MODE_SATELLITE || mode == MODE_SATELLITE) coverageLevel = -1;
+        if (value == MODE_SATELLITE || mode == MODE_SATELLITE) { coverageLevel = -1; coverageLod = null; }
         if (value == MODE_FLYOVER && live == null) {
             live = new LiveFlyover(getContext(), () -> { requestRender(); return kotlin.Unit.INSTANCE; });
             live.setResourceLoading(resourceLoading);
@@ -810,10 +968,13 @@ public final class NativeMapView extends GLSurfaceView {
         if (mode == MODE_FLYOVER && value != MODE_FLYOVER && live != null) live.clearDiskCache();   // Flyover off -> free its disk cache
         int previous = mode;
         mode = value;
+        if (tiles != null) tiles.setMode3d(value == MODE_3D);   // OOM fix 2026-12-07: 3D layers loaded only in 3D
         stopMotion();
         float target = modePitch(value);
         boolean animated = (value == MODE_3D && previous == MODE_MAP) || (value == MODE_MAP && previous == MODE_3D);
-        if (animated) animatePitchTo(target); else setPitchInternal(target);
+        removeCallbacks(tiltAfter3d); pendingTilt = Float.NaN;
+        if (value == MODE_3D && previous == MODE_MAP && preload3dMaxMs() > 0) holdTiltFor3d(target);
+        else if (animated) animatePitchTo(target); else setPitchInternal(target);
         DiagLog.log("mode " + MODE_NAMES[value] + " pitchDeg=" + Math.round(Math.toDegrees(target)) + " zoom=" + zoom
                 + " tiltMs=" + (animated ? tiltMs : 0));
         refreshVisible();

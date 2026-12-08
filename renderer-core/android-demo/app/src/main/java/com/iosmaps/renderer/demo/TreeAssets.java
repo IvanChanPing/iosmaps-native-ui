@@ -58,7 +58,7 @@ final class TreeAssets {
     private final SecureRandom random = new SecureRandom();
     private final String sid;
     private final ExecutorService worker = Executors.newSingleThreadExecutor(r -> {
-        Thread t = new Thread(r, "tree-assets"); t.setDaemon(true); return t;
+        Thread t = new Thread(() -> { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND); r.run(); }, "tree-assets"); t.setDaemon(true); return t;   // background priority like TileStore workers (iosmaps-rea perf playbook 2026-12-05)
     });
     private final ConcurrentHashMap<String, Entry> entries = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, ColourEntry> materialColours = new ConcurrentHashMap<>();
@@ -239,6 +239,19 @@ final class TreeAssets {
             } finally { e.queued = false; }
         });
         return 0;
+    }
+
+    /** Purpose (Claude 2026-12-07, user video: buildings flash DARK BROWN ~0.5 s after the 3D tilt): true while this
+     * material's colour is still being fetched (never requested, or queued with no result and no failure yet).
+     * Why: materialColour returns 0 while loading and the native pass then keeps the mesh's own (dark) vertex colour;
+     * phone log fae5bad: nativeMaterial loading 29.643 -> resolved 30.017-30.126 = the flash. iOS sets a render item up
+     * only once its resources are ready (PendingRenderItemSetup). Failed / manifest-unavailable = false, so those
+     * buildings still draw with the old fallback colour instead of vanishing. Any thread; no IO. */
+    boolean materialPending(long id) {
+        String version = version60;
+        if (version == null || token == null) return false;
+        ColourEntry e = materialColours.get(version + ":" + Long.toUnsignedString(id));
+        return e == null || (e.colours == null && e.failedAt == 0);
     }
 
     /** Purpose: select ordinary daytime DaVinci material colour, preserving one-based parent inheritance.

@@ -143,6 +143,12 @@ public final class NativeMapHost extends FrameLayout {
         NavGlLayer.trace("mapLifecycle resume preserve=" + map.getPreserveEGLContextOnPause());
         map.onResume(); map.refreshVisible();
     }
+    /** Purpose: forward Android's memory signal like the test app's MapActivity (OOM fix 865020b): drop decoded tiles
+     * and GPU tiles not on screen. Invocation: Activity.onTrimMemory on the UI thread. */
+    public void trimMemory(int level) {
+        if (tiles != null) tiles.trimMemory(level);
+        map.trimMemory(level);
+    }
     public void onPause() {
         NavGlLayer.trace("mapLifecycle pause preserve=" + map.getPreserveEGLContextOnPause());
         cancelAnimation(true); markers.cancelPick(); map.onPause();

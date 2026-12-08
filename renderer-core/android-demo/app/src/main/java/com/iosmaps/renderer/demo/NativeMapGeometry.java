@@ -66,6 +66,34 @@ public final class NativeMapGeometry {
     // legacy12, Z4, AO base4, native material ID8, normal4; immutable after publication.
     // Verification: host mesh/cache checks; Android pixels not yet tested.
     byte[] terrainBuildings = new byte[0];
+    // Purpose (Claude 2026-12-07, OOM fix): false = this copy carries only the flat-map layers; its 3D-only data
+    // (terrainBuildings, detailed) was left on disk / dropped because the map is not in 3D mode.
+    // Why: phone crash 2 (2026-12-07 09:09) was a 14.8 MB terrainBuildings array read in flat Map mode, which never
+    // draws it. TileStore reloads the 3D part (same gpuId, see with3dFrom) when 3D mode is switched on.
+    boolean has3d = true;
+    /** True when this 3D tile was built without its street-level detail (detailed ground surfaces and/or finer
+     *  tree tiles) because its level is only shown zoomed out (NativeTileClient.wantsDetail). Decoded-cache marker. */
+    boolean detailSkipped;
+    // Purpose (Claude 2026-12-07, OOM step 2; MapLibre FillExtrusionBucket::upload releases CPU vertices once uploaded):
+    // token3d identifies this tile's 3D layer content (copies share it, a re-read 3D copy gets a new one), so the GPU
+    // knows it already holds them. cpu3dReleased = a light copy whose terrain mesh / detailed vertices were dropped
+    // after upload; if the GPU later loses them, TileStore re-reads them from the decoded disk cache (or network).
+    Object token3d = new Object();
+    boolean cpu3dReleased;
+    private boolean terrainReleased;   // the dropped terrainBuildings array was non-empty
+    boolean hasTerrainMesh() { return terrainBuildings.length > 0 || terrainReleased; }
+    // Tallest building in this tile, metres (Claude 2026-12-08, user: "the level 3D starts at should depend on the zoom
+    // the tallest building in the area would be visible at"). Read once from the flat-map mesh (bldg142.hpp: 12-byte
+    // vertices, uint16 height in decimetres at byte 4); 0 when the tile has none. Used by the renderer's per-tile
+    // on-screen-size rule (Cesium screen-space error idea), not by the decoder.
+    private float tallestMetres = -1f;
+    float tallestBuildingMetres() {
+        if (tallestMetres >= 0f) return tallestMetres;
+        if (buildings.length == 0) return Float.NaN;   // unknown (no flat mesh in this copy): caller keeps old rule
+        int max = 0;
+        for (int p = 4; p + 1 < buildings.length; p += 12) max = Math.max(max, (buildings[p] & 0xff) | (buildings[p + 1] & 0xff) << 8);
+        return tallestMetres = max / 10f;
+    }
     /** iOS 3D trees (Claude 2026-12-04, NXYP/9): instances placed by the style-58 tag-100 point cloud. Set only by the
      *  worker before publication (like sourceVersion); EMPTY when the tile has none or came from an older stream. */
     TreeInstances trees = TreeInstances.EMPTY;
@@ -96,7 +124,17 @@ public final class NativeMapGeometry {
     // Newest request first (2026-12-03): tiles on screen now are built before tiles already panned past.
     private static final java.util.concurrent.ExecutorService FOOTPRINTS = new java.util.concurrent.ThreadPoolExecutor(2, 2, 0L,
             java.util.concurrent.TimeUnit.MILLISECONDS, new java.util.concurrent.LinkedBlockingDeque<Runnable>() {
-                @Override public boolean offer(Runnable task) { return offerFirst(task); }
+                // Bounded (Claude 2026-12-07, OOM fix; Codex finding): each queued job holds its tile's building mesh,
+                // and the queue had no limit. Past FOOTPRINT_QUEUE_MAX the OLDEST job is dropped and its tile marked
+                // not-queued, so the renderer asks again next frame if that tile is still on screen.
+                @Override public boolean offer(Runnable task) {
+                    while (size() >= FOOTPRINT_QUEUE_MAX) {
+                        Runnable dropped = pollLast();
+                        if (dropped == null) break;
+                        if (dropped instanceof FootprintJob) ((FootprintJob) dropped).dropped();
+                    }
+                    return offerFirst(task);
+                }
             }, r -> {
         Thread t = new Thread(() -> {
             android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DEFAULT);   // tiles now wait for this
@@ -117,18 +155,26 @@ public final class NativeMapGeometry {
         footprintsWantedAt = System.nanoTime();
         if (footprintsFirstAsked == 0) footprintsFirstAsked = footprintsWantedAt;
         if (footprintsReady != null || !footprintsQueued.compareAndSet(false, true)) return;
-        FOOTPRINTS.execute(() -> {
+        FOOTPRINTS.execute(new FootprintJob(this, wake));
+    }
+    private static final int FOOTPRINT_QUEUE_MAX = 24;
+    private static final class FootprintJob implements Runnable {
+        private final NativeMapGeometry tile;
+        private final Runnable wake;
+        FootprintJob(NativeMapGeometry tile, Runnable wake) { this.tile = tile; this.wake = wake; }
+        void dropped() { tile.footprintsQueued.set(false); }
+        @Override public void run() {
             try {
-                if (System.nanoTime() - footprintsWantedAt > 2_000_000_000L) return;   // tile left the screen
-                footprintsReady = FootprintDiskCache.load(buildings);   // saved copy, else build + save
+                if (System.nanoTime() - tile.footprintsWantedAt > 2_000_000_000L) return;   // tile left the screen
+                tile.footprintsReady = FootprintDiskCache.load(tile.buildings);   // saved copy, else build + save
                 if (wake != null) wake.run();
             } catch (RuntimeException bad) {
-                footprintsFailed = true;
+                tile.footprintsFailed = true;
                 DiagLog.log("footprints failed " + bad);
             } finally {
-                footprintsQueued.set(false);
+                tile.footprintsQueued.set(false);
             }
-        });
+        }
     }
     private static final byte[] NO_BUILDINGS = new byte[0];
     // Purpose: identify this decoded tile in the GPU LRU without retaining its Java vertex arrays.
@@ -443,6 +489,8 @@ public final class NativeMapGeometry {
         crosswalks = source.crosswalks; surfaces = source.surfaces; lanes = source.lanes;
         buildings = source.buildings;
         terrainBuildings = source.terrainBuildings;
+        has3d = source.has3d; detailSkipped = source.detailSkipped;
+        token3d = source.token3d; cpu3dReleased = source.cpu3dReleased; terrainReleased = source.terrainReleased;
         trees = source.trees;
         detailed = source.detailed;
         ground = source.ground;
@@ -450,6 +498,48 @@ public final class NativeMapGeometry {
         placeSourcesComplete = source.placeSourcesComplete;
         pointPath = source.pointPath;
         gpuPrepared = source.gpuPrepared;
+    }
+
+    // Purpose (Claude 2026-12-07, OOM fix): flat-map copy / 3D re-attach that keep this tile's gpuId and shared paths,
+    // so switching Map <-> 3D never re-uploads the flat geometry (tile loading stays fast).
+    // Invocation: TileStore (UI thread for without3d on mode change / publication; tile worker for with3dFrom).
+    NativeMapGeometry without3d() {
+        if (!has3d) return this;
+        NativeMapGeometry copy = new NativeMapGeometry(this, places);
+        copy.detailed = DetailedSurface.EMPTY; copy.terrainBuildings = new byte[0]; copy.has3d = false;
+        copy.cpu3dReleased = false; copy.terrainReleased = false;
+        return copy;
+    }
+    NativeMapGeometry with3dFrom(NativeMapGeometry full) {
+        NativeMapGeometry copy = new NativeMapGeometry(this, places);
+        copy.detailed = full.detailed; copy.terrainBuildings = full.terrainBuildings; copy.has3d = true;
+        copy.detailSkipped = full.detailSkipped;
+        copy.trees = full.trees;   // a Map-mode base lacks the finer tree tiles (Map-mode load fix); 3D takes the full set
+        copy.token3d = new Object(); copy.cpu3dReleased = false; copy.terrainReleased = false;
+        return copy;
+    }
+    /** Light copy after the GPU holds this tile's 3D layers: same gpuId/token3d, no terrain mesh or detailed vertices. */
+    NativeMapGeometry released3dCopy() {
+        NativeMapGeometry copy = new NativeMapGeometry(this, places);
+        copy.terrainReleased = hasTerrainMesh();
+        copy.terrainBuildings = new byte[0];
+        copy.detailed = DetailedSurface.withoutVertices(detailed);
+        copy.cpu3dReleased = true;
+        return copy;
+    }
+    /** Bytes of the 3D-only layers (terrain building mesh + detailed surfaces); 0 for a flat-only copy. */
+    long bytes3d() {
+        long total = terrainBuildings.length;
+        for (DetailedSurface group : detailed) total += group.vertices.length + 128L + group.attrs.size() * 64L;
+        return total;
+    }
+    static void skipFully(java.io.DataInputStream in, long n) throws IOException {
+        long left = n;
+        while (left > 0) {
+            int step = in.skipBytes((int) Math.min(left, 1 << 20));
+            if (step <= 0) throw new java.io.EOFException("Truncated decoded tile");
+            left -= step;
+        }
     }
 
     NativeMapGeometry withPlaceCompletion(boolean complete) {
@@ -520,8 +610,27 @@ public final class NativeMapGeometry {
         return new NativeMapGeometry(this, joined.toArray(new PlaceLabel[0]));
     }
 
+    // DBG/decode (Claude 2026-12-07, tile-load debugging, REMOVE after diagnosis): per-section Java parse nanos of read(),
+    // accumulated per worker thread; NativeTileClient.fetchGeometry appends them to its auto-uploaded "tile" trace line.
+    // Sections: 0 layers 1 water 2 roads 3 surfaces 4 polygons 5 roadLabels 6 places 7 trees 8 detailed 9 elevations 10 build.
+    static final ThreadLocal<long[]> DBG_DECODE = ThreadLocal.withInitial(() -> new long[11]);   // DBG/decode
+    private static long dbgLap(long[] dbg, int section, long since) {   // DBG/decode
+        long now = System.nanoTime(); dbg[section] += now - since; return now;   // DBG/decode
+    }   // DBG/decode
     public static NativeMapGeometry read(InputStream stream, IosRoadStyles styles) throws IOException {
+        return read(stream, styles, true);
+    }
+    /** keep3d=false (Claude 2026-12-07, Map-mode tile load): the 3D street-surface section is skipped, not built, and the
+     *  result is marked flat (has3d=false); 3D mode re-reads the tile in full. */
+    public static NativeMapGeometry read(InputStream stream, IosRoadStyles styles, boolean keep3d) throws IOException {
+        return read(stream, styles, keep3d, keep3d);
+    }
+    /** keepDetail=false with keep3d=true (Claude 2026-12-08, user: far less ground shape from high up): a 3D tile whose
+     *  level is only shown zoomed out skips the detailed street-surface section (kerbs, sidewalks, rounded corners);
+     *  the rest of its 3D data (ground raster, trees in the tile itself) stays. */
+    public static NativeMapGeometry read(InputStream stream, IosRoadStyles styles, boolean keep3d, boolean keepDetail) throws IOException {
         DataInputStream input = new DataInputStream(stream);
+        long[] dbg = DBG_DECODE.get(); long dbgT = System.nanoTime();   // DBG/decode
         int version;
         if (input.readInt() != 0x4e585950 || ((version = input.readInt()) < 1 || version > 12)
                 || input.readInt() != 3) {
@@ -574,6 +683,7 @@ public final class NativeMapGeometry {
             if (layer == 1) { lineCounts = counts; lineXy = xy; }
             if (layer == 2) { polygonCounts = counts; polygonXy = xy; }
         }
+        dbgT = dbgLap(dbg, 0, dbgT);   // DBG/decode
         // NXYP/2 trailer: (attr3, attr71) per polygon shape; water shapes become closed fill rings.
         // All 845 shapes of the real z12/1205/1539 tile wind the same way (no hole rings), so each
         // shape is filled on its own with the default winding rule.
@@ -596,6 +706,7 @@ public final class NativeMapGeometry {
                 cursor += count;
             }
         }
+        dbgT = dbgLap(dbg, 1, dbgT);   // DBG/decode
         // NXYP/3 trailer: per line shape its cumulative attributes; matched to an Apple style here on the
         // tile worker (never on the UI thread). Distinct attribute sets keep their conditional colors.
         Map<String, RoadGroup> groups = new LinkedHashMap<>();
@@ -636,6 +747,7 @@ public final class NativeMapGeometry {
                 cursor += count;
             }
         }
+        dbgT = dbgLap(dbg, 2, dbgT);   // DBG/decode
         // NXYP/4 trailer: street-surface meshes. PINECrosswalk ({100:11}) keeps its stripe mapping; every other mesh is
         // matched to its Apple style (same matching graph as roads) and grouped by its full attributes.
         java.util.List<Crosswalk> crosswalks = new java.util.ArrayList<>();
@@ -708,6 +820,7 @@ public final class NativeMapGeometry {
                 crosswalks.add(c);
             }
         }
+        dbgT = dbgLap(dbg, 3, dbgT);   // DBG/decode
         // Purpose: preserve every tag-32 feature attribute for Apple conditional polygon colors.
         // Invocation: NXYP/6 trailer after all preexisting road/surface/lane fields.
         // Contract: bounded pair counts, style matching and color variants stay on the tile worker.
@@ -739,6 +852,7 @@ public final class NativeMapGeometry {
                 cursor += count;
             }
         }
+        dbgT = dbgLap(dbg, 4, dbgT);   // DBG/decode
         // Purpose: resolve every NXYP/7 label onto the longest source line shape, once on the tile worker.
         // Invocation: after all prior trailers; withRoads later joins base and style-20 names.
         // Contract: preserve native style bounds and valid offset-zero text; reject malformed UTF-8/ranges; locale 0 is the
@@ -766,6 +880,7 @@ public final class NativeMapGeometry {
                 if (label != null) labelList.add(label);
             }
         }
+        dbgT = dbgLap(dbg, 5, dbgT);   // DBG/decode
         java.util.List<PlaceLabel> placeList = new java.util.ArrayList<>();
         if (version >= 8) {
             int n = input.readInt();
@@ -788,9 +903,14 @@ public final class NativeMapGeometry {
                     placeList.add(new PlaceLabel(text, x, y, type, rank, type == 190 ? Math.max(16, minZoom) : minZoom));
             }
         }
+        dbgT = dbgLap(dbg, 6, dbgT);   // DBG/decode
         TreeInstances trees = version >= 9 ? TreeInstances.readWire(input) : TreeInstances.EMPTY;
-        DetailedSurface[] detailed = version >= 10 ? DetailedSurface.readWire(input, styles) : DetailedSurface.EMPTY;
+        dbgT = dbgLap(dbg, 7, dbgT);   // DBG/decode
+        DetailedSurface[] detailed = DetailedSurface.EMPTY;
+        if (version >= 10) { if (keep3d && keepDetail) detailed = DetailedSurface.readWire(input, styles); else DetailedSurface.skipWire(input); }
+        dbgT = dbgLap(dbg, 8, dbgT);   // DBG/decode
         if (version >= 11) trees = trees.readElevations(input);
+        dbgT = dbgLap(dbg, 9, dbgT);   // DBG/decode
         GroundRaster ground = version >= 12 ? GroundRaster.readWire(input) : GroundRaster.EMPTY;
         if (input.read() != -1) throw new IOException("Trailing map geometry data");
         NativeMapGeometry result = new NativeMapGeometry(paths[1], paths[2], points, water,
@@ -801,6 +921,8 @@ public final class NativeMapGeometry {
                 sortedSurfaces(surfaceGroups), laneGroups.values().toArray(new LaneGroup[0]), NO_BUILDINGS);
         result.trees = trees;
         result.detailed = detailed;
+        result.has3d = keep3d;
+        dbgLap(dbg, 10, dbgT);   // DBG/decode
         result.ground = ground;
         return result;
     }
@@ -846,10 +968,11 @@ public final class NativeMapGeometry {
     // Verification: host Java/real-data checks; Android delivery remains unbuilt.
     void prepareGpu() {
         if (gpuPrepared) return;
-        water.prepare(false);
-        for (PolygonGroup group : polygons) group.path.prepare(false);
-        for (RoadGroup group : roads) group.path.prepare(true);
-        for (SurfaceGroup group : surfaces) group.path.prepare(false);
+        // Distance copies (TilePath.prepareWithLods, 2026-12-08) for the big flat layers: water, land, roads, surfaces.
+        water.prepareWithLods(false);
+        for (PolygonGroup group : polygons) group.path.prepareWithLods(false);
+        for (RoadGroup group : roads) group.path.prepareWithLods(true);
+        for (SurfaceGroup group : surfaces) group.path.prepareWithLods(false);
         for (LaneGroup group : lanes) group.path.prepare(true);
         for (Crosswalk group : crosswalks) group.path.prepare(false);
         for (int i = 0; i < points.length; i += 2) pointPath.moveTo(points[i], points[i + 1]);
@@ -874,7 +997,8 @@ public final class NativeMapGeometry {
     // Appearance group style/attrs are serialized explicitly: composed base-label groups may not be drawn roads.
     // Readback interns groups within a tile; no per-label 24-row appearance array is allocated.
     // Verification: source/reader order and real NXYP/7 labels checked; Android presentation remains separate.
-    static final int CACHE_FORMAT = 21;   // 21 (2026-12-07): ground raster cell (span/col/row) for rasters borrowed from an ancestor.
+    static final int CACHE_FORMAT = 22;   // 22 (2026-12-08): TilePath distance copies after water/polygon/road/surface paths.
+    // was 21   // 21 (2026-12-07): ground raster cell (span/col/row) for rasters borrowed from an ancestor.
     // was 20   // 20 (2026-12-07): iOS ground material raster (GroundRaster) after terrain buildings.
     // was 19   // 19 (2026-12-05): detailed ground re-based onto the flat map (no floating).
     // was 18   // 18 (2026-12-05): native building materials, AO base and normals in 3D vertices.
@@ -883,15 +1007,15 @@ public final class NativeMapGeometry {
     void writeCache(java.io.DataOutputStream out) throws IOException {
         if (!gpuPrepared) throw new IllegalStateException("Prepare before caching");
         out.writeInt(0x4e4d4731); out.writeInt(CACHE_FORMAT);
-        water.writePacked(out); pointPath.writePacked(out);
+        water.writePacked(out); water.writeLods(out); pointPath.writePacked(out);
         out.writeInt(polygons.length);
-        for (PolygonGroup g : polygons) { out.writeInt(g.style); writeAttrs(out, g.attrs); g.path.writePacked(out); }
+        for (PolygonGroup g : polygons) { out.writeInt(g.style); writeAttrs(out, g.attrs); g.path.writePacked(out); g.path.writeLods(out); }
         out.writeInt(roads.length);
-        for (RoadGroup g : roads) { out.writeInt(g.style); writeAttrs(out, g.attrs); g.path.writePacked(out); }
+        for (RoadGroup g : roads) { out.writeInt(g.style); writeAttrs(out, g.attrs); g.path.writePacked(out); g.path.writeLods(out); }
         out.writeInt(unmatchedRoads);
         out.writeInt(surfaces.length);
         for (SurfaceGroup g : surfaces) {
-            out.writeInt(g.style); out.writeInt(g.order); writeAttrs(out, g.attrs); g.path.writePacked(out);
+            out.writeInt(g.style); out.writeInt(g.order); writeAttrs(out, g.attrs); g.path.writePacked(out); g.path.writeLods(out);
         }
         out.writeInt(lanes.length);
         for (LaneGroup g : lanes) { out.writeInt(g.style); out.writeInt(g.color); g.path.writePacked(out); }
@@ -920,28 +1044,29 @@ public final class NativeMapGeometry {
         out.writeInt(terrainBuildings.length); out.write(terrainBuildings);
         ground.writeCache(out);
     }
-    static NativeMapGeometry readCache(java.io.DataInputStream in, IosRoadStyles styles) throws IOException {
+    /** keep3d=false (flat Map/Flyover modes): the 3D-only sections are skipped on disk instead of allocated. */
+    static NativeMapGeometry readCache(java.io.DataInputStream in, IosRoadStyles styles, boolean keep3d) throws IOException {
         if (in.readInt() != 0x4e4d4731 || in.readInt() != CACHE_FORMAT) throw new IOException("Old decoded-tile cache");
-        TilePath water = new TilePath(); water.readPacked(in);
+        TilePath water = new TilePath(); water.readPacked(in); water.readLods(in);
         TilePath points = new TilePath(); points.readPacked(in);
         PolygonGroup[] polygons = new PolygonGroup[count(in)];
         for (int i = 0; i < polygons.length; i++) {
             int style = readStyle(in, styles);
             polygons[i] = new PolygonGroup(style, readAttrs(in, 40), styles);
-            polygons[i].path.readPacked(in);
+            polygons[i].path.readPacked(in); polygons[i].path.readLods(in);
         }
         RoadGroup[] roads = new RoadGroup[count(in)];
         for (int i = 0; i < roads.length; i++) {
             int style = readStyle(in, styles);
             roads[i] = new RoadGroup(style, readAttrs(in, 40), styles);
-            roads[i].path.readPacked(in);
+            roads[i].path.readPacked(in); roads[i].path.readLods(in);
         }
         int unmatched = in.readInt();
         SurfaceGroup[] surfaces = new SurfaceGroup[count(in)];
         for (int i = 0; i < surfaces.length; i++) {
             int style = readStyle(in, styles), order = in.readInt();
             surfaces[i] = new SurfaceGroup(style, order, readAttrs(in, 40), styles);
-            surfaces[i].path.readPacked(in);
+            surfaces[i].path.readPacked(in); surfaces[i].path.readLods(in);
         }
         LaneGroup[] lanes = new LaneGroup[count(in)];
         for (int i = 0; i < lanes.length; i++) { lanes[i] = new LaneGroup(in.readInt(), in.readInt()); lanes[i].path.readPacked(in); }
@@ -992,10 +1117,13 @@ public final class NativeMapGeometry {
             places[i] = new PlaceLabel(text, x, y, type, rank, minZoom);
         }
         TreeInstances trees = TreeInstances.readCache(in);
-        DetailedSurface[] detailed = DetailedSurface.readCache(in, styles);
+        DetailedSurface[] detailed = DetailedSurface.EMPTY;
+        if (keep3d) detailed = DetailedSurface.readCache(in, styles); else DetailedSurface.skipCache(in);
         int terrainBytes = in.readInt();
         if (terrainBytes < 0 || terrainBytes > (64 << 20) || terrainBytes % 96 != 0) throw new IOException("Bad terrain building mesh");
-        byte[] terrainBuildings = new byte[terrainBytes]; in.readFully(terrainBuildings);
+        byte[] terrainBuildings = new byte[0];
+        if (keep3d) { terrainBuildings = new byte[terrainBytes]; in.readFully(terrainBuildings); }
+        else skipFully(in, terrainBytes);
         GroundRaster ground = GroundRaster.readCache(in);
         if (in.read() != -1) throw new IOException("Trailing decoded-tile data");
         NativeMapGeometry g = new NativeMapGeometry(new TilePath(), new TilePath(), new float[0], water,
@@ -1005,6 +1133,7 @@ public final class NativeMapGeometry {
         g.trees = trees;
         g.detailed = detailed;
         g.terrainBuildings = terrainBuildings;
+        g.has3d = keep3d;
         g.ground = ground;
         g.gpuPrepared = true;
         return g;
@@ -1042,13 +1171,13 @@ public final class NativeMapGeometry {
 
     // Bytes held by the prepared vertex arrays (TileStore sizes its LRU by this; Claude 2026-12-01).
     long byteSize() {
-        long total = water.byteSize() + pointPath.byteSize() + buildings.length + terrainBuildings.length + trees.byteSize();   // footprints are transient (see requestFootprints)
-        for (PolygonGroup group : polygons) total += group.path.byteSize();
+        long total = water.heapSize() + pointPath.byteSize() + buildings.length + terrainBuildings.length + trees.byteSize();   // footprints are transient (see requestFootprints)
+        for (PolygonGroup group : polygons) total += group.path.heapSize();
         java.util.IdentityHashMap<RoadLabelGroup, Boolean> appearanceGroups = new java.util.IdentityHashMap<>();
         for (RoadGroup group : roads) {
-            total += group.path.byteSize(); appearanceGroups.put(group.labelStyle, Boolean.TRUE);
+            total += group.path.heapSize(); appearanceGroups.put(group.labelStyle, Boolean.TRUE);
         }
-        for (SurfaceGroup group : surfaces) total += group.path.byteSize();
+        for (SurfaceGroup group : surfaces) total += group.path.heapSize();
         for (DetailedSurface group : detailed) total += group.vertices.length + 128L + group.attrs.size() * 64L;
         for (LaneGroup group : lanes) total += group.path.byteSize();
         for (Crosswalk group : crosswalks) total += group.path.byteSize();

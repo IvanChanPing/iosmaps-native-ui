@@ -35,6 +35,17 @@ final class DetailedSurface {
         this.lane = lane; this.stripe = stripe; this.vertices = vertices;
     }
 
+    // Purpose (Claude 2026-12-07, OOM step 2): same record without its vertex bytes, once they are on the GPU.
+    // Style/variant/stripe metadata stays: drawDetailedPass reads it every frame. Vertices are only an upload source.
+    private DetailedSurface(DetailedSurface s) {
+        attrs = s.attrs; style = s.style; variant = s.variant; lane = s.lane; stripe = s.stripe; vertices = new byte[0];
+    }
+    static DetailedSurface[] withoutVertices(DetailedSurface[] src) {
+        DetailedSurface[] out = new DetailedSurface[src.length];
+        for (int i = 0; i < src.length; i++) out[i] = new DetailedSurface(src[i]);
+        return out;
+    }
+
     static boolean selected(Map<Integer, Integer> attrs) {
         return Integer.valueOf(19).equals(attrs.get(5));
     }
@@ -213,5 +224,38 @@ final class DetailedSurface {
             out[i] = new DetailedSurface(attrs, lane, stripe, b, styles);
         }
         return out;
+    }
+    // Purpose (Claude 2026-12-07, Map-mode tile load): pass over the fresh-wire 3D surface section without building it.
+    // Why: phone log db60d05 (DBG/decode section 8) - readWire was the largest part of every tile's Java parse
+    // (86-698 ms) and Map mode discards its result (TileStore publishes without3d()). Reference: QGIS 789eccb skips
+    // layers the renderer does not draw; mlt-core leaves undecoded columns raw until used. 3D re-reads the tile in full.
+    // Contract: consumes exactly the bytes readWire consumes, with the same count checks, so the stream stays aligned.
+    static void skipWire(DataInputStream in) throws IOException {
+        int records = count(in, 1 << 16);
+        for (int r = 0; r < records; r++) {
+            attrs(in); in.readInt(); NativeMapGeometry.skipFully(in, 16);
+            int n = count(in, 1 << 22);
+            if (n % 9 != 0) throw new IOException("Detailed triangle XYZ count");
+            NativeMapGeometry.skipFully(in, 4L * n);
+            int strips = count(in, 1 << 20);
+            for (int s = 0; s < strips; s++) {
+                int size = count(in, 1 << 22);
+                if (size % 3 != 0) throw new IOException("Detailed lane XYZ count");
+                NativeMapGeometry.skipFully(in, 4L * size);
+            }
+        }
+    }
+    // Purpose (Claude 2026-12-07, OOM fix): pass over the cached 3D surface section without keeping its vertex bytes.
+    // Why: phone crashes 2026-12-06/07 (Java heap 512 MB full) — flat Map mode loaded every tile's 3D surfaces and
+    // never drew them. Invocation: NativeMapGeometry.readCache when the map is not in 3D mode.
+    // Contract: reads exactly the bytes readCache reads, with the same checks, so the stream stays aligned.
+    static void skipCache(DataInputStream in) throws IOException {
+        int records = count(in, 1 << 20);
+        for (int i = 0; i < records; i++) {
+            attrs(in); in.readBoolean(); floats(in, 4);
+            int n = count(in, 64 << 20);
+            if (n % 72 != 0) throw new IOException("Cached detailed triangle stride");
+            NativeMapGeometry.skipFully(in, n);
+        }
     }
 }

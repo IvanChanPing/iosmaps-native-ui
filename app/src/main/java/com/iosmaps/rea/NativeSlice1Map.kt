@@ -152,6 +152,7 @@ internal class NativeSlice1Map(val host: NativeMapHost) {
     /** Native GO/resume invalidates both layout-deferred and active browse camera requests. */
     fun cancelCamera() { begin() }
     fun pause() { begin(); host.onPause() }
+    fun trimMemory(level: Int) = host.trimMemory(level)
     fun close() {
         closed = true; begin()
         host.setCameraListener(null); host.setLongPressListener(null); host.setTapListener(null)

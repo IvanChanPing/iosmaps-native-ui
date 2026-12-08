@@ -1385,8 +1385,12 @@ class MainActivity : ComponentActivity() {
         googleMap?.close(); googleMap = null
         mapView = null; mapContainer = null; super.onDestroy()
     }
-    // NativeMapHost has no SDK memory-forwarding hook; renderer owns its internal resources.
-    override fun onTrimMemory(level: Int) { super.onTrimMemory(level) }
+    // Same filter as the test app's MapActivity: UI hidden / background / running low or critical -> trim map tiles.
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level < TRIM_MEMORY_UI_HIDDEN && level != TRIM_MEMORY_RUNNING_LOW && level != TRIM_MEMORY_RUNNING_CRITICAL) return
+        googleMap?.trimMemory(level)
+    }
     override fun onConfigurationChanged(newConfig: Configuration) { super.onConfigurationChanged(newConfig); MapsAppearance.configurationChanged(newConfig); applyAppearance() }
     override fun onSaveInstanceState(outState: Bundle) {
         pendingNavigation?.let { outState.putBundle("native.pending", saveNativeRequest(it)) }
